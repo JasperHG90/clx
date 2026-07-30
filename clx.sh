@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# clx — launch Claude Code with a provider profile from ~/.clx/config.toml.
+#
+# A profile sets the ANTHROPIC_* env vars that point Claude Code at a
+# provider (Anthropic, Bifrost, an Ollama-compatible gateway, ...). Skills,
+# plugins, and MCP servers in ~/.claude are unaffected.
+
+set -euo pipefail
+
+CLX_DIR="${CLX_DIR:-$HOME/.clx}"
+CONFIG_FILE="${CLX_CONFIG_FILE:-$CLX_DIR/config.toml}"
+
+PROFILE=""
+NEW=0
+EDIT=0
+LIST=0
+CLAUDE_ARGS=()
+
+usage() {
+  cat <<EOF
+Usage: clx [PROFILE] [options] [-- claude args...]
+
+Launch Claude Code with a provider profile from $CONFIG_FILE.
+A profile sets the ANTHROPIC_* env vars that point Claude Code at a
+provider (Anthropic, Bifrost, an Ollama-compatible gateway, ...).
+Skills, plugins, and MCP servers in ~/.claude are unaffected.
+
+Options:
+  -l, --list       List configured profiles and exit
+  -n, --new        Run the create-profile wizard, then launch with it
+  -e, --edit [P]   Edit profile P (or pick one) in the wizard, then launch
+  -h, --help       Show this help
+
+Behavior:
+  clx               Interactive: pick a profile, create a new one, or edit
+  clx bifrost       Launch with profile 'bifrost'
+  clx -e bifrost    Edit profile 'bifrost' (pre-filled), then launch
+  clx -e            Pick a profile to edit
+  clx bifrost -- -v Forward '-v' to claude
+  clx -- --flag     Pick a profile, forward --flag to claude
+
+Config: $CONFIG_FILE  (override with \$CLX_CONFIG_FILE or \$CLX_DIR)
+Format: TOML, one [profile] table per provider. Keys map 1:1 to env vars:
+
+  [bifrost]
+  ANTHROPIC_BASE_URL = "http://localhost:8080/anthropic"
+  ANTHROPIC_AUTH_TOKEN = "\$MY_BIFROST_TOKEN"   # expanded from env at launch
+  ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"
+  ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"
+  ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"
+  ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"
+
+A value containing \$VAR or \${VAR} is expanded from your environment at
+launch; an unresolved reference is an error. ANTHROPIC_BASE_URL and
+ANTHROPIC_AUTH_TOKEN are required; the model fields are optional.
+EOF
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 \
+    || { echo "clx: required command not found: $1" >&2; exit 1; }
+}
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# Refuse cleanly when there is no controlling terminal. The wizard and the
+# profile menus read from /dev/tty; without one, every read fails and the
+# script would crash with cryptic unbound-variable errors instead of a
+# message. Direct `clx <profile>` does not call this — it launches headless.
+require_tty() {
+  if ! { : </dev/tty ; } 2>/dev/null; then
+    echo "clx: this action needs an interactive terminal (no controlling tty)." >&2
+    exit 1
+  fi
+}
+
+ensure_config_dir() {
+  mkdir -p "$CLX_DIR"
+  chmod 700 "$CLX_DIR" 2>/dev/null || true
+}
+# Emit existing profile names, one per line. No output (exit 0) if the file
+# is missing or has no profiles; exit 2 on a parse error.
+profile_names() {
+  CONFIG_FILE="$CONFIG_FILE" python3 <<'PY'
+import os, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.stderr.write("clx: requires Python 3.11+ (tomllib) to read TOML\n")
+    sys.exit(1)
+path = os.environ["CONFIG_FILE"]
+if not os.path.isfile(path):
+    sys.exit(0)
+try:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+except tomllib.TOMLDecodeError as e:
+    sys.stderr.write(f"clx: failed to parse {path}: {e}\n")
+    sys.exit(2)
+for n in data:
+    if isinstance(data[n], dict):
+        print(n)
+PY
+}
+
+list_profiles() {
+  CONFIG_FILE="$CONFIG_FILE" python3 <<'PY'
+import os, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.stderr.write("clx: requires Python 3.11+ (tomllib) to read TOML\n")
+    sys.exit(1)
+path = os.environ["CONFIG_FILE"]
+if not os.path.isfile(path):
+    print(f"clx: no config at {path}")
+    sys.exit(0)
+try:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+except tomllib.TOMLDecodeError as e:
+    sys.stderr.write(f"clx: failed to parse {path}: {e}\n")
+    sys.exit(2)
+names = [n for n in data if isinstance(data[n], dict)]
+if not names:
+    print(f"clx: no profiles defined in {path}")
+    sys.exit(0)
+print(f"Profiles in {path}:")
+for n in names:
+    base = data[n].get("ANTHROPIC_BASE_URL", "")
+    print(f"  [{n}]  {base}")
+PY
+}
+
+# Emit `export KEY='value'` lines for a profile, expanding $VAR / ${VAR}
+# from the environment. Exits non-zero with a message on any problem.
+load_profile() {
+  local name="$1"
+  CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" python3 <<'PY'
+import os, sys, re
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.stderr.write("clx: requires Python 3.11+ (tomllib) to read TOML\n")
+    sys.exit(1)
+path = os.environ["CONFIG_FILE"]
+name = os.environ["PROFILE_NAME"]
+KNOWN = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+)
+if not os.path.isfile(path):
+    sys.stderr.write(f"clx: config file not found: {path}\n")
+    sys.exit(1)
+try:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+except tomllib.TOMLDecodeError as e:
+    sys.stderr.write(f"clx: failed to parse {path}: {e}\n")
+    sys.exit(2)
+if name not in data:
+    avail = ", ".join(sorted(k for k in data if isinstance(data[k], dict))) or "(none)"
+    sys.stderr.write(f"clx: profile '{name}' not found. Available: {avail}\n")
+    sys.exit(3)
+sec = data[name]
+if not isinstance(sec, dict):
+    sys.stderr.write(f"clx: profile '{name}' is not a table\n")
+    sys.exit(2)
+for k in sec:
+    if k not in KNOWN:
+        sys.stderr.write(f"clx: profile '{name}' has unknown field '{k}'\n")
+        sys.stderr.write(f"      allowed: {', '.join(KNOWN)}\n")
+        sys.exit(2)
+for req in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
+    if req not in sec or not str(sec[req]).strip():
+        sys.stderr.write(f"clx: profile '{name}' is missing required field '{req}'\n")
+        sys.exit(2)
+def expand(val, key):
+    def repl(m):
+        var = m.group(1) or m.group(2)
+        if var not in os.environ or os.environ[var] == "":
+            sys.stderr.write(f"clx: profile '{name}' field '{key}' references ${var} which is not set\n")
+            sys.exit(4)
+        return os.environ[var]
+    return re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)', repl, val)
+out = []
+for k in KNOWN:
+    if k in sec:
+        ev = expand(str(sec[k]), k)
+        esc = ev.replace("'", "'\\''")
+        out.append(f"export {k}='{esc}'")
+sys.stdout.write("\n".join(out))
+PY
+}
+
+# Append a [profile] section to the config file.
+write_profile() {
+  local name="$1" base="$2" token="$3" haiku="$4" sonnet="$5" opus="$6" fable="$7"
+  ensure_config_dir
+  CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" \
+  V_BASE_URL="$base" V_AUTH_TOKEN="$token" V_HAIKU="$haiku" V_SONNET="$sonnet" \
+  V_OPUS="$opus" V_FABLE="$fable" python3 <<'PY'
+import os
+path = os.environ["CONFIG_FILE"]
+name = os.environ["PROFILE_NAME"]
+def esc(s):
+    return (s.replace("\\", "\\\\")
+             .replace('"', '\\"')
+             .replace("\n", "\\n")
+             .replace("\r", "\\r")
+             .replace("\t", "\\t"))
+fields = [
+    ("ANTHROPIC_BASE_URL", os.environ["V_BASE_URL"]),
+    ("ANTHROPIC_AUTH_TOKEN", os.environ["V_AUTH_TOKEN"]),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", os.environ["V_HAIKU"]),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", os.environ["V_SONNET"]),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", os.environ["V_OPUS"]),
+    ("ANTHROPIC_DEFAULT_FABLE_MODEL", os.environ["V_FABLE"]),
+]
+lines = [f'["{esc(name)}"]']
+for k, v in fields:
+    if v != "":
+        lines.append(f'{k} = "{esc(v)}"')
+content = "\n".join(lines) + "\n"
+need_sep = os.path.isfile(path) and os.path.getsize(path) > 0
+with open(path, "a") as f:
+    if need_sep:
+        f.write("\n")
+    f.write(content)
+PY
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+}
+
+has_profile() {
+  local n
+  [[ ${#PROFILE_NAMES[@]} -eq 0 ]] && return 1
+  for n in "${PROFILE_NAMES[@]}"; do
+    [[ "$n" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# Prompt for the six profile fields, using $1..$6 as defaults (raw, may be
+# empty). Sets globals BASE TOKEN HAIKU SONNET OPUS FABLE. A non-empty token
+# default is kept on Enter and is NEVER echoed (the literal stays hidden).
+prompt_fields() {
+  local d_base="${1:-}" d_token="${2:-}" d_haiku="${3:-}" \
+        d_sonnet="${4:-}" d_opus="${5:-}" d_fable="${6:-}"
+  # Init the globals we set via `read`. A failed read (no tty, EOF) would
+  # otherwise leave them unset and trip `set -u` on the lines below.
+  BASE="" TOKEN="" HAIKU="" SONNET="" OPUS="" FABLE=""
+  while :; do
+    read -r -p "ANTHROPIC_BASE_URL [${d_base}]: " BASE </dev/tty
+    BASE="$(trim "${BASE:-$d_base}")"
+    [[ -n "$BASE" ]] && break
+    echo "  base URL required" >&2
+  done
+  if [[ -n "$d_token" ]]; then
+    # -s: do not echo the typed token. The kept default is never shown either.
+    # echo advances the line since -s also swallows the Enter newline.
+    read -rs -p "ANTHROPIC_AUTH_TOKEN (literal or \$VAR) [Enter to keep current]: " TOKEN </dev/tty
+    echo
+    TOKEN="$(trim "$TOKEN")"
+    [[ -z "$TOKEN" ]] && TOKEN="$d_token"
+  else
+    while :; do
+      read -rs -p "ANTHROPIC_AUTH_TOKEN (literal or \$VAR): " TOKEN </dev/tty
+      echo
+      TOKEN="$(trim "$TOKEN")"
+      [[ -n "$TOKEN" ]] && break
+      echo "  token required (use \$VAR to reference an env var)" >&2
+    done
+  fi
+  read -r -p "ANTHROPIC_DEFAULT_HAIKU_MODEL  [${d_haiku}]: " HAIKU </dev/tty
+  HAIKU="$(trim "${HAIKU:-$d_haiku}")"
+  read -r -p "ANTHROPIC_DEFAULT_SONNET_MODEL [${d_sonnet}]: " SONNET </dev/tty
+  SONNET="$(trim "${SONNET:-$d_sonnet}")"
+  read -r -p "ANTHROPIC_DEFAULT_OPUS_MODEL   [${d_opus}]: " OPUS </dev/tty
+  OPUS="$(trim "${OPUS:-$d_opus}")"
+  read -r -p "ANTHROPIC_DEFAULT_FABLE_MODEL  [${d_fable}]: " FABLE </dev/tty
+  FABLE="$(trim "${FABLE:-$d_fable}")"
+}
+
+create_profile() {
+  local default_name="${1:-}" name
+  echo "" >&2
+  echo "Create a new profile." >&2
+  while :; do
+    read -r -p "Profile name${default_name:+ [$default_name]}: " name </dev/tty
+    name="$(trim "${name:-$default_name}")"
+    if [[ -z "$name" ]]; then
+      echo "  name required" >&2; continue
+    fi
+    if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      echo "  use only letters, digits, underscore, dash" >&2; continue
+    fi
+    if [[ "$name" =~ ^[0-9]+$ ]]; then
+      echo "  a purely-numeric name clashes with menu indices — add a letter" >&2; continue
+    fi
+    if has_profile "$name"; then
+      echo "  '$name' already exists — choose another" >&2; continue
+    fi
+    break
+  done
+  prompt_fields "https://api.anthropic.com" "" \
+                "claude-haiku-4-5" "claude-sonnet-5" "claude-opus-4-8" "claude-fable-5"
+  write_profile "$name" "$BASE" "$TOKEN" "$HAIKU" "$SONNET" "$OPUS" "$FABLE"
+  echo "clx: wrote profile '$name' to $CONFIG_FILE" >&2
+  echo "$name"
+}
+
+# Emit the six raw (unexpanded) field values for a profile, NUL-delimited in
+# fixed order: base, token, haiku, sonnet, opus, fable. Used to pre-fill edit.
+# NUL-delimited (not newline) so a value containing a newline cannot desync
+# the reader in edit_profile; the reader uses `read -rd ''`.
+read_profile_raw() {
+  local name="$1"
+  CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" python3 <<'PY'
+import os, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.stderr.write("clx: requires Python 3.11+ (tomllib) to read TOML\n")
+    sys.exit(1)
+path = os.environ["CONFIG_FILE"]
+name = os.environ["PROFILE_NAME"]
+ORDER = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
+         "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+         "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL")
+if not os.path.isfile(path):
+    sys.stderr.write(f"clx: config file not found: {path}\n")
+    sys.exit(1)
+try:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+except tomllib.TOMLDecodeError as e:
+    sys.stderr.write(f"clx: failed to parse {path}: {e}\n")
+    sys.exit(2)
+if name not in data or not isinstance(data[name], dict):
+    sys.stderr.write(f"clx: profile '{name}' not found\n")
+    sys.exit(3)
+sec = data[name]
+for k in ORDER:
+    sys.stdout.write(str(sec.get(k, "")) + "\0")
+PY
+}
+
+# Surgically update one [profile] section: rewrite the six known ANTHROPIC_*
+# keys in place and leave every other line in the file (other sections,
+# comments inside or outside this section, blank lines, unknown keys) alone.
+rewrite_profile() {
+  local name="$1" base="$2" token="$3" haiku="$4" sonnet="$5" opus="$6" fable="$7"
+  CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" \
+  V_BASE_URL="$base" V_AUTH_TOKEN="$token" V_HAIKU="$haiku" V_SONNET="$sonnet" \
+  V_OPUS="$opus" V_FABLE="$fable" python3 <<'PY'
+import os, sys, re
+path = os.environ["CONFIG_FILE"]
+name = os.environ["PROFILE_NAME"]
+def esc(s):
+    # Escape for a TOML basic string. Backslash and quote first, then control
+    # chars so a value containing a newline round-trips as "\n", not a raw
+    # newline (which is illegal inside a basic string).
+    return (s.replace("\\", "\\\\")
+             .replace('"', '\\"')
+             .replace("\n", "\\n")
+             .replace("\r", "\\r")
+             .replace("\t", "\\t"))
+# Ordered so keys typed during this edit land in a stable position if appended.
+ORDER = [
+    ("ANTHROPIC_BASE_URL", os.environ["V_BASE_URL"]),
+    ("ANTHROPIC_AUTH_TOKEN", os.environ["V_AUTH_TOKEN"]),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", os.environ["V_HAIKU"]),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", os.environ["V_SONNET"]),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", os.environ["V_OPUS"]),
+    ("ANTHROPIC_DEFAULT_FABLE_MODEL", os.environ["V_FABLE"]),
+]
+known = dict(ORDER)
+def header_name(line):
+    s = line.strip()
+    if "#" in s:
+        s = s[:s.index("#")].strip()  # tolerate a trailing comment on the header
+    if s.startswith("[") and s.endswith("]") and len(s) > 2:
+        key = s[1:-1].strip()
+        if len(key) >= 2 and key[0] == key[-1] and key[0] in ('"', "'"):
+            key = key[1:-1]
+        return key
+    return None
+def assign_key(line):
+    m = re.match(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=', line)
+    return m.group(1) if m else None
+with open(path, "r") as f:
+    lines = f.read().splitlines()
+start = None
+for i, ln in enumerate(lines):
+    if header_name(ln) == name:
+        start = i
+        break
+if start is None:
+    sys.stderr.write(f"clx: could not locate profile '{name}' in {path}\n")
+    sys.exit(3)
+end = len(lines)
+for i in range(start + 1, len(lines)):
+    if header_name(lines[i]) is not None:
+        end = i
+        break
+# Rebuild the section: keep the header, then walk the existing body. Known
+# keys are rewritten in place (dropped if the new value is empty); comments,
+# blanks, and unknown keys are preserved verbatim. Known keys not already
+# present are appended at the end.
+new_body = [f'["{esc(name)}"]']
+written = set()
+for ln in lines[start + 1:end]:
+    k = assign_key(ln)
+    if k in known:
+        v = known[k]
+        if v != "":
+            new_body.append(f'{k} = "{esc(v)}"')
+        written.add(k)
+    else:
+        new_body.append(ln)
+for k, v in ORDER:
+    if k not in written and v != "":
+        new_body.append(f'{k} = "{esc(v)}"')
+result = lines[:start] + new_body + lines[end:]
+with open(path, "w") as f:
+    f.write("\n".join(result) + "\n")
+PY
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+}
+
+edit_profile() {
+  local name="$1" d_base d_token d_haiku d_sonnet d_opus d_fable
+  if [[ ${#PROFILE_NAMES[@]} -eq 0 ]] || ! has_profile "$name"; then
+    echo "clx: profile '$name' not found." >&2
+    list_profiles >&2
+    return 1
+  fi
+  # Read the NUL-delimited fields straight from the function. Not via $():
+  # command substitution truncates at the first NUL. read -rd '' reads up to
+  # each NUL, so a value containing a newline is preserved exactly.
+  { IFS= read -rd '' d_base;   IFS= read -rd '' d_token;  IFS= read -rd '' d_haiku;
+    IFS= read -rd '' d_sonnet; IFS= read -rd '' d_opus;   IFS= read -rd '' d_fable; \
+  } < <(read_profile_raw "$name")
+  echo "" >&2
+  echo "Edit profile '$name' (press Enter to keep current)." >&2
+  prompt_fields "$d_base" "$d_token" "$d_haiku" "$d_sonnet" "$d_opus" "$d_fable"
+  rewrite_profile "$name" "$BASE" "$TOKEN" "$HAIKU" "$SONNET" "$OPUS" "$FABLE"
+  echo "clx: updated profile '$name' in $CONFIG_FILE" >&2
+}
+
+# List existing profiles and read a choice; echo the chosen name. No create
+# option — used for picking a target to edit.
+pick_existing() {
+  local sel i n
+  if [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
+    echo "clx: no profiles to edit — use 'clx -n' to create one." >&2
+    return 1
+  fi
+  while :; do
+    echo "" >&2
+    echo "Profiles:" >&2
+    i=1
+    for n in "${PROFILE_NAMES[@]}"; do
+      printf '  %2d) %s\n' "$i" "$n" >&2
+      i=$((i+1))
+    done
+    read -r -p "Edit which: " sel </dev/tty
+    sel="$(trim "$sel")"
+    if [[ -z "$sel" ]]; then echo "  empty input" >&2; continue; fi
+    if [[ "$sel" =~ ^[0-9]+$ ]]; then
+      sel="${sel#"${sel%%[!0]*}"}"; sel="${sel:-0}"
+      if (( sel >= 1 && sel <= ${#PROFILE_NAMES[@]} )); then
+        echo "${PROFILE_NAMES[$((sel-1))]}"
+        return
+      fi
+      echo "  out of range" >&2; continue
+    fi
+    if has_profile "$sel"; then echo "$sel"; return; fi
+    echo "  no profile named '$sel'" >&2
+  done
+}
+
+choose_profile() {
+  local sel i n new_idx edit_idx target
+  if [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
+    create_profile
+    return
+  fi
+  while :; do
+    echo "" >&2
+    echo "Available profiles:" >&2
+    i=1
+    for n in "${PROFILE_NAMES[@]}"; do
+      printf '  %2d) %s\n' "$i" "$n" >&2
+      i=$((i+1))
+    done
+    new_idx="$i"           # create
+    edit_idx=$((i+1))      # edit
+    printf '  %2d) create a new profile\n' "$new_idx" >&2
+    printf '  %2d) edit an existing profile\n' "$edit_idx" >&2
+    read -r -p "Choose: " sel </dev/tty
+    sel="$(trim "$sel")"
+    if [[ -z "$sel" ]]; then echo "  empty input" >&2; continue; fi
+    if [[ "$sel" =~ ^[0-9]+$ ]]; then
+      # Strip leading zeros so (( )) reads decimal, not octal (avoids
+      # "value too great for base" noise on input like 08/09).
+      sel="${sel#"${sel%%[!0]*}"}"
+      sel="${sel:-0}"
+      if (( sel == new_idx )); then
+        create_profile
+        return
+      elif (( sel == edit_idx )); then
+        target="$(pick_existing)" || continue
+        edit_profile "$target" || continue
+        echo "$target"; return
+      elif (( sel >= 1 && sel < new_idx )); then
+        echo "${PROFILE_NAMES[$((sel-1))]}"
+        return
+      else
+        echo "  out of range" >&2; continue
+      fi
+    fi
+    if has_profile "$sel"; then
+      echo "$sel"; return
+    fi
+    echo "  no profile named '$sel'" >&2
+  done
+}
+
+# --- arg parsing ---------------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)    usage; exit 0 ;;
+    -l|--list)    LIST=1; shift ;;
+    -n|--new)     NEW=1; shift ;;
+    -e|--edit)    EDIT=1; shift ;;
+    --)           shift; CLAUDE_ARGS+=("$@"); break ;;
+    -*)           echo "clx: unknown option: $1 (use -- to forward args to claude)" >&2; exit 1 ;;
+    *)            PROFILE="$1"; shift
+                   # Forward remaining args to claude, stripping a single
+                   # leading "--" separator so `clx bifrost -- --flag` works.
+                   [[ "${1:-}" == "--" ]] && shift
+                   CLAUDE_ARGS+=("$@"); break ;;
+  esac
+done
+
+need python3
+
+if [[ "$LIST" -eq 1 ]]; then
+  list_profiles
+  exit 0
+fi
+
+# claude is needed for everything below (wizard + launch), but not for
+# --list above. Check before profile resolution so a missing claude fails
+# before the wizard writes a profile to disk.
+need claude
+
+# --- resolve profile -----------------------------------------------------
+
+# The interactive branches (edit, new, or no profile given) read from
+# /dev/tty; refuse cleanly if there is no controlling terminal. A direct
+# `clx <profile>` skips this and launches headless.
+if (( EDIT || NEW )) || [[ -z "$PROFILE" ]]; then
+  require_tty
+fi
+
+names="$(profile_names)" || exit $?
+PROFILE_NAMES=()
+if [[ -n "$names" ]]; then
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && PROFILE_NAMES+=("$line")
+  done <<<"$names"
+fi
+
+if [[ "$EDIT" -eq 1 ]]; then
+  if [[ -z "$PROFILE" ]]; then
+    PROFILE="$(pick_existing)" || exit $?
+  fi
+  edit_profile "$PROFILE" || exit $?
+elif [[ "$NEW" -eq 1 ]]; then
+  PROFILE="$(create_profile "${PROFILE:-}")"
+elif [[ -n "$PROFILE" ]]; then
+  if ! has_profile "$PROFILE"; then
+    echo "clx: profile '$PROFILE' not found." >&2
+    list_profiles >&2
+    exit 1
+  fi
+elif [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
+  echo "clx: no profiles found at $CONFIG_FILE — let's create one." >&2
+  PROFILE="$(create_profile)"
+else
+  PROFILE="$(choose_profile)"
+fi
+
+# --- load + launch -------------------------------------------------------
+
+profile_env="$(load_profile "$PROFILE")" || exit $?
+# Start from a clean slate so the profile — not inherited env — is authoritative.
+# ANTHROPIC_API_KEY is unset too: a stale direct-API key would otherwise let
+# Claude Code bypass the profile's gateway (e.g. Bifrost) and hit Anthropic.
+unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY \
+      ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL \
+      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL
+eval "$profile_env"
+
+TOKEN_LOG="<unset>"
+if [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+  if (( ${#ANTHROPIC_AUTH_TOKEN} > 8 )); then
+    TOKEN_LOG="${ANTHROPIC_AUTH_TOKEN:0:4}…"
+  else
+    TOKEN_LOG="<set>"
+  fi
+fi
+echo "clx: profile=$PROFILE  base=${ANTHROPIC_BASE_URL:-<unset>}  auth=$TOKEN_LOG" >&2
+
+if [[ ${#CLAUDE_ARGS[@]} -gt 0 ]]; then
+  exec claude "${CLAUDE_ARGS[@]}"
+else
+  exec claude
+fi

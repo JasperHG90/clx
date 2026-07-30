@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Regression tests for clx.sh.
+
+Standalone (stdlib only). Run:  python3 tests/test_clx.py
+
+Covers the edit path the adversarial review poked at:
+  - the no-tty gate refuses cleanly (not a crash)
+  - an edit that keeps every default preserves within-section comments,
+    unknown fields, other sections, and a raw $VAR token (unexpanded)
+  - an edit that changes one field lands the change and preserves the rest
+  - a field value containing a newline does not desync the parser or corrupt
+    other fields (the NUL-delimited read_profile_raw fix)
+"""
+import os, sys, pty, select, time, subprocess, tempfile, tomllib, shutil
+
+CLX = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clx.sh"))
+
+
+def write_config(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def load(path):
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def make_shim(tmp):
+    """A fake `claude` so `need claude` passes and exec is harmless."""
+    b = os.path.join(tmp, "bin")
+    os.makedirs(b)
+    p = os.path.join(b, "claude")
+    with open(p, "w") as f:
+        f.write("#!/usr/bin/env bash\necho SHIM \"$*\"\nexit 0\n")
+    os.chmod(p, 0o755)
+    return b
+
+
+def run_pty(args, env, inputs, timeout=8):
+    """Run clx in a pty; feed inputs[i] each time a prompt (': ') appears."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(args[0], args, env)
+        os._exit(127)
+    buf = b""
+    sent = 0
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while sent < len(inputs) and b": " in chunk:
+                os.write(fd, inputs[sent].encode())
+                sent += 1
+                time.sleep(0.05)
+                break
+        try:
+            w, _ = os.waitpid(pid, os.WNOHANG)
+            if w == pid:
+                break
+        except ChildProcessError:
+            break
+    time.sleep(0.2)
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    return buf.decode(errors="replace")
+
+
+def env_for(cfg, shim):
+    env = dict(os.environ)
+    env["CLX_CONFIG_FILE"] = cfg
+    env["PATH"] = shim + os.pathsep + env["PATH"]
+    return env
+
+
+def config_with_extras(cfg):
+    write_config(cfg, (
+        '# top comment - keep me\n'
+        '["bifrost"]\n'
+        '# base url note\n'
+        'ANTHROPIC_BASE_URL = "http://x"\n'
+        'ANTHROPIC_AUTH_TOKEN = "$MY_TOKEN"\n'
+        'ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"\n'
+        'ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"\n'
+        'ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"\n'
+        'ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"\n'
+        'ANTHROPIC_BETAS = "extra-field"\n'  # unknown field - must survive
+        '\n'
+        '["anthropic"]\n'
+        'ANTHROPIC_BASE_URL = "https://api.anthropic.com"\n'
+        'ANTHROPIC_AUTH_TOKEN = "sk-lit"\n'
+    ))
+
+
+def test_no_tty_gate():
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        write_config(cfg, '["bifrost"]\nANTHROPIC_BASE_URL = "http://x"\n'
+                         'ANTHROPIC_AUTH_TOKEN = "tok"\n')
+        shim = make_shim(tmp)
+        env = env_for(cfg, shim)
+        r = subprocess.run([CLX, "-e", "bifrost"], env=env,
+                           start_new_session=True, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=10)
+        assert r.returncode == 1, f"expected exit 1, got {r.returncode}: {r.stderr!r}"
+        assert b"interactive terminal" in r.stderr, r.stderr
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_edit_noop_preserves_everything():
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        config_with_extras(cfg)
+        env = env_for(cfg, make_shim(tmp))
+        env["MY_TOKEN"] = "expandedtok"  # must NOT be substituted at edit time
+        run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 6)
+        after = open(cfg).read()
+        assert "# top comment - keep me" in after, "top comment lost:\n" + after
+        assert "# base url note" in after, "within-section comment lost:\n" + after
+        assert 'ANTHROPIC_BETAS = "extra-field"' in after, "extra field lost:\n" + after
+        assert "$MY_TOKEN" in after, "$VAR token expanded at edit time:\n" + after
+        assert "sk-lit" in after and '["anthropic"]' in after, "other section lost:\n" + after
+        d = load(cfg)
+        assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "$MY_TOKEN"
+        assert d["bifrost"]["ANTHROPIC_BETAS"] == "extra-field"
+        assert d["bifrost"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "fable"
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_edit_change_preserves_rest():
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        config_with_extras(cfg)
+        env = env_for(cfg, make_shim(tmp))
+        # keep base, keep token, change haiku, keep sonnet/opus/fable
+        run_pty([CLX, "-e", "bifrost"], env,
+                ["\n", "\n", "NEW-HAIKU\n", "\n", "\n", "\n"])
+        after = open(cfg).read()
+        assert "# top comment - keep me" in after, "top comment lost:\n" + after
+        assert "# base url note" in after, "within-section comment lost:\n" + after
+        assert 'ANTHROPIC_BETAS = "extra-field"' in after, "extra field lost:\n" + after
+        assert "$MY_TOKEN" in after, "$VAR token expanded:\n" + after
+        d = load(cfg)
+        assert d["bifrost"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "NEW-HAIKU", d["bifrost"]
+        assert d["bifrost"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "sonnet"
+        assert d["bifrost"]["ANTHROPIC_BETAS"] == "extra-field"
+        assert d["anthropic"]["ANTHROPIC_AUTH_TOKEN"] == "sk-lit"
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_multiline_value_no_corruption():
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        # A token with an embedded newline (basic string + \n escape).
+        write_config(cfg, (
+            '["bifrost"]\n'
+            'ANTHROPIC_BASE_URL = "http://x"\n'
+            'ANTHROPIC_AUTH_TOKEN = "line1\\nline2"\n'
+            'ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"\n'
+            'ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"\n'
+            'ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"\n'
+            'ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"\n'
+        ))
+        env = env_for(cfg, make_shim(tmp))
+        run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 6)
+        d = load(cfg)
+        assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "line1\nline2", \
+            f"token corrupted: {d['bifrost']['ANTHROPIC_AUTH_TOKEN']!r}"
+        # Pre-fix this was 'f' - the parser desynced and the last field was lost.
+        assert d["bifrost"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "fable", \
+            f"fable corrupted (parser desync): {d['bifrost']}"
+    finally:
+        shutil.rmtree(tmp)
+
+
+def main():
+    tests = [test_no_tty_gate, test_edit_noop_preserves_everything,
+             test_edit_change_preserves_rest, test_multiline_value_no_corruption]
+    for t in tests:
+        t()
+        print(f"PASS {t.__name__}")
+    print(f"\n{len(tests)} tests passed.")
+
+
+if __name__ == "__main__":
+    main()
