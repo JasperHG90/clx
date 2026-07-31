@@ -266,15 +266,17 @@ prompt_fields() {
   done
   if [[ -n "$d_token" ]]; then
     # -s: do not echo the typed token. The kept default is never shown either.
-    # echo advances the line since -s also swallows the Enter newline.
+    # echo advances the line since -s also swallows the Enter newline. It must
+    # go to stderr: create_profile echoes the profile NAME on stdout for capture
+    # by $(...), so a stray stdout newline here would corrupt the captured name.
     read -rs -p "ANTHROPIC_AUTH_TOKEN (literal or \$VAR) [Enter to keep current]: " TOKEN </dev/tty
-    echo
+    echo >&2
     TOKEN="$(trim "$TOKEN")"
     [[ -z "$TOKEN" ]] && TOKEN="$d_token"
   else
     while :; do
       read -rs -p "ANTHROPIC_AUTH_TOKEN (literal or \$VAR): " TOKEN </dev/tty
-      echo
+      echo >&2
       TOKEN="$(trim "$TOKEN")"
       [[ -n "$TOKEN" ]] && break
       echo "  token required (use \$VAR to reference an env var)" >&2

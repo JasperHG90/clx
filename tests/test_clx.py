@@ -11,7 +11,15 @@ Covers the edit path the adversarial review poked at:
   - a field value containing a newline does not desync the parser or corrupt
     other fields (the NUL-delimited read_profile_raw fix)
 """
-import os, sys, pty, select, time, subprocess, tempfile, tomllib, shutil
+
+import os
+import pty
+import select
+import time
+import subprocess
+import tempfile
+import tomllib
+import shutil
 
 CLX = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clx.sh"))
 
@@ -32,7 +40,7 @@ def make_shim(tmp):
     os.makedirs(b)
     p = os.path.join(b, "claude")
     with open(p, "w") as f:
-        f.write("#!/usr/bin/env bash\necho SHIM \"$*\"\nexit 0\n")
+        f.write('#!/usr/bin/env bash\necho SHIM "$*"\nexit 0\n')
     os.chmod(p, 0o755)
     return b
 
@@ -83,35 +91,46 @@ def env_for(cfg, shim):
 
 
 def config_with_extras(cfg):
-    write_config(cfg, (
-        '# top comment - keep me\n'
-        '["bifrost"]\n'
-        '# base url note\n'
-        'ANTHROPIC_BASE_URL = "http://x"\n'
-        'ANTHROPIC_AUTH_TOKEN = "$MY_TOKEN"\n'
-        'ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"\n'
-        'ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"\n'
-        'ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"\n'
-        'ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"\n'
-        'ANTHROPIC_BETAS = "extra-field"\n'  # unknown field - must survive
-        '\n'
-        '["anthropic"]\n'
-        'ANTHROPIC_BASE_URL = "https://api.anthropic.com"\n'
-        'ANTHROPIC_AUTH_TOKEN = "sk-lit"\n'
-    ))
+    write_config(
+        cfg,
+        (
+            "# top comment - keep me\n"
+            '["bifrost"]\n'
+            "# base url note\n"
+            'ANTHROPIC_BASE_URL = "http://x"\n'
+            'ANTHROPIC_AUTH_TOKEN = "$MY_TOKEN"\n'
+            'ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"\n'
+            'ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"\n'
+            'ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"\n'
+            'ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"\n'
+            'ANTHROPIC_BETAS = "extra-field"\n'  # unknown field - must survive
+            "\n"
+            '["anthropic"]\n'
+            'ANTHROPIC_BASE_URL = "https://api.anthropic.com"\n'
+            'ANTHROPIC_AUTH_TOKEN = "sk-lit"\n'
+        ),
+    )
 
 
 def test_no_tty_gate():
     tmp = tempfile.mkdtemp()
     try:
         cfg = os.path.join(tmp, "config.toml")
-        write_config(cfg, '["bifrost"]\nANTHROPIC_BASE_URL = "http://x"\n'
-                         'ANTHROPIC_AUTH_TOKEN = "tok"\n')
+        write_config(
+            cfg,
+            '["bifrost"]\nANTHROPIC_BASE_URL = "http://x"\n'
+            'ANTHROPIC_AUTH_TOKEN = "tok"\n',
+        )
         shim = make_shim(tmp)
         env = env_for(cfg, shim)
-        r = subprocess.run([CLX, "-e", "bifrost"], env=env,
-                           start_new_session=True, stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=10)
+        r = subprocess.run(
+            [CLX, "-e", "bifrost"],
+            env=env,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+        )
         assert r.returncode == 1, f"expected exit 1, got {r.returncode}: {r.stderr!r}"
         assert b"interactive terminal" in r.stderr, r.stderr
     finally:
@@ -131,7 +150,9 @@ def test_edit_noop_preserves_everything():
         assert "# base url note" in after, "within-section comment lost:\n" + after
         assert 'ANTHROPIC_BETAS = "extra-field"' in after, "extra field lost:\n" + after
         assert "$MY_TOKEN" in after, "$VAR token expanded at edit time:\n" + after
-        assert "sk-lit" in after and '["anthropic"]' in after, "other section lost:\n" + after
+        assert "sk-lit" in after and '["anthropic"]' in after, (
+            "other section lost:\n" + after
+        )
         d = load(cfg)
         assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "$MY_TOKEN"
         assert d["bifrost"]["ANTHROPIC_BETAS"] == "extra-field"
@@ -147,15 +168,18 @@ def test_edit_change_preserves_rest():
         config_with_extras(cfg)
         env = env_for(cfg, make_shim(tmp))
         # keep base, keep token, change haiku, keep sonnet/opus/fable
-        run_pty([CLX, "-e", "bifrost"], env,
-                ["\n", "\n", "NEW-HAIKU\n", "\n", "\n", "\n"])
+        run_pty(
+            [CLX, "-e", "bifrost"], env, ["\n", "\n", "NEW-HAIKU\n", "\n", "\n", "\n"]
+        )
         after = open(cfg).read()
         assert "# top comment - keep me" in after, "top comment lost:\n" + after
         assert "# base url note" in after, "within-section comment lost:\n" + after
         assert 'ANTHROPIC_BETAS = "extra-field"' in after, "extra field lost:\n" + after
         assert "$MY_TOKEN" in after, "$VAR token expanded:\n" + after
         d = load(cfg)
-        assert d["bifrost"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "NEW-HAIKU", d["bifrost"]
+        assert d["bifrost"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "NEW-HAIKU", d[
+            "bifrost"
+        ]
         assert d["bifrost"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "sonnet"
         assert d["bifrost"]["ANTHROPIC_BETAS"] == "extra-field"
         assert d["anthropic"]["ANTHROPIC_AUTH_TOKEN"] == "sk-lit"
@@ -168,30 +192,69 @@ def test_multiline_value_no_corruption():
     try:
         cfg = os.path.join(tmp, "config.toml")
         # A token with an embedded newline (basic string + \n escape).
-        write_config(cfg, (
-            '["bifrost"]\n'
-            'ANTHROPIC_BASE_URL = "http://x"\n'
-            'ANTHROPIC_AUTH_TOKEN = "line1\\nline2"\n'
-            'ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"\n'
-            'ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"\n'
-            'ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"\n'
-            'ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"\n'
-        ))
+        write_config(
+            cfg,
+            (
+                '["bifrost"]\n'
+                'ANTHROPIC_BASE_URL = "http://x"\n'
+                'ANTHROPIC_AUTH_TOKEN = "line1\\nline2"\n'
+                'ANTHROPIC_DEFAULT_HAIKU_MODEL = "haiku"\n'
+                'ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"\n'
+                'ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"\n'
+                'ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"\n'
+            ),
+        )
         env = env_for(cfg, make_shim(tmp))
         run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 6)
         d = load(cfg)
-        assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "line1\nline2", \
+        assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "line1\nline2", (
             f"token corrupted: {d['bifrost']['ANTHROPIC_AUTH_TOKEN']!r}"
+        )
         # Pre-fix this was 'f' - the parser desynced and the last field was lost.
-        assert d["bifrost"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "fable", \
+        assert d["bifrost"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "fable", (
             f"fable corrupted (parser desync): {d['bifrost']}"
+        )
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_create_then_launch():
+    """`clx -n` creates a profile and launches it without a name corruption.
+
+    Regression: create_profile echoes the new profile NAME on stdout for the
+    caller's `$(...)` capture, but the `echo` that advanced past the hidden
+    token read also went to stdout, prepending a newline. The captured name
+    became "\\nbifrost", so the immediate launch failed with "profile not
+    found". The advancing echo now goes to stderr.
+    """
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")  # does not exist yet
+        env = env_for(cfg, make_shim(tmp))
+        env["CLX_DIR"] = tmp  # keep ensure_config_dir out of the real ~/.clx
+        # name, base (accept default), token, haiku/sonnet/opus/fable (accept).
+        out = run_pty(
+            [CLX, "-n"],
+            env,
+            ["bifrost\n", "\n", "sk-test\n", "\n", "\n", "\n", "\n"],
+        )
+        assert "not found" not in out, f"launch saw a corrupted name:\n{out}"
+        assert "SHIM" in out, f"expected the shimmed claude to launch:\n{out}"
+        d = load(cfg)
+        assert "bifrost" in d, f"profile not written: {list(d)}"
+        assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "sk-test", d["bifrost"]
     finally:
         shutil.rmtree(tmp)
 
 
 def main():
-    tests = [test_no_tty_gate, test_edit_noop_preserves_everything,
-             test_edit_change_preserves_rest, test_multiline_value_no_corruption]
+    tests = [
+        test_no_tty_gate,
+        test_edit_noop_preserves_everything,
+        test_edit_change_preserves_rest,
+        test_multiline_value_no_corruption,
+        test_create_then_launch,
+    ]
     for t in tests:
         t()
         print(f"PASS {t.__name__}")
