@@ -83,6 +83,50 @@ def run_pty(args, env, inputs, timeout=8):
     return buf.decode(errors="replace")
 
 
+def run_pty_prompts(args, env, steps, timeout=15):
+    """Run in a pty; send each step's input once its prompt is on screen.
+
+    ``steps`` is a list of ``(needle, text)`` pairs. ``text`` is written once
+    ``needle`` first appears in the cumulative output, in order. Gating on the
+    specific prompt (not just "a chunk arrived") keeps the driver robust when
+    several prompts coalesce into one read, which is what made a ``": "``-per-
+    chunk feeder flake under CI's buffering.
+    """
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(args[0], args, env)
+        os._exit(127)
+    buf = b""
+    i = 0
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        while i < len(steps) and steps[i][0].encode() in buf:
+            os.write(fd, steps[i][1].encode())
+            i += 1
+            time.sleep(0.05)
+        try:
+            w, _ = os.waitpid(pid, os.WNOHANG)
+            if w == pid:
+                break
+        except ChildProcessError:
+            break
+    time.sleep(0.2)
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    return buf.decode(errors="replace")
+
+
 def env_for(cfg, shim):
     env = dict(os.environ)
     env["CLX_CONFIG_FILE"] = cfg
@@ -233,10 +277,18 @@ def test_create_then_launch():
         env = env_for(cfg, make_shim(tmp))
         env["CLX_DIR"] = tmp  # keep ensure_config_dir out of the real ~/.clx
         # name, base (accept default), token, haiku/sonnet/opus/fable (accept).
-        out = run_pty(
+        out = run_pty_prompts(
             [CLX, "-n"],
             env,
-            ["bifrost\n", "\n", "sk-test\n", "\n", "\n", "\n", "\n"],
+            [
+                ("Profile name", "bifrost\n"),
+                ("ANTHROPIC_BASE_URL", "\n"),
+                ("ANTHROPIC_AUTH_TOKEN", "sk-test\n"),
+                ("HAIKU_MODEL", "\n"),
+                ("SONNET_MODEL", "\n"),
+                ("OPUS_MODEL", "\n"),
+                ("FABLE_MODEL", "\n"),
+            ],
         )
         assert "not found" not in out, f"launch saw a corrupted name:\n{out}"
         assert "SHIM" in out, f"expected the shimmed claude to launch:\n{out}"
