@@ -1,0 +1,176 @@
+manifest_version = 17
+agents = []
+mcp_servers = []
+targets = []
+managed_files = []
+symlinks = []
+
+[[skill]]
+qualified_name = "4290899e4697f267/readme-creator"
+repo_alias = "4290899e4697f267"
+source_path = "skills/documentation/readme-creator"
+target_dir = ".claude/skills/readme-creator"
+history = []
+content_hash = "3e2e2e5a78baadea6631bc9db3e9e6acda2d3c3807d0c9d3705929dd05cd93ab"
+risk_acknowledged = false
+
+[skill.current]
+sha = "1d92f60fed5599f0f04bbcfe72733b0aa60be7c8"
+installed_at = "2026-07-31T06:17:32.229845Z"
+
+[[skill]]
+qualified_name = "4290899e4697f267/release"
+repo_alias = "4290899e4697f267"
+source_path = "skills/ops/release"
+target_dir = ".claude/skills/release"
+history = []
+content_hash = "9464803dbf2f5bcb306122f52bc286bb3c2d1d891b6b1a14c2ec602c1cb7730c"
+risk_acknowledged = false
+
+[skill.current]
+sha = "65c95907825ba0728bb0c18c89c95fd24d47583e"
+installed_at = "2026-07-31T06:17:36.669117Z"
+
+[[skill]]
+qualified_name = "4290899e4697f267/terminal-gif"
+repo_alias = "4290899e4697f267"
+source_path = "skills/documentation/terminal-gif"
+target_dir = ".claude/skills/terminal-gif"
+history = []
+content_hash = "599a57b4fa4629c81fd9d53b3f7c6617b230fab04cd9dde33d318bb0c1756711"
+risk_acknowledged = false
+
+[skill.current]
+sha = "516c105a9d8260c80a9d1fd8cb4004fe22a74225"
+installed_at = "2026-07-31T06:17:38.994612Z"
+
+[[skill]]
+qualified_name = "4290899e4697f267/generate-art"
+repo_alias = "4290899e4697f267"
+source_path = "skills/tools/generate-art"
+target_dir = ".claude/skills/generate-art"
+history = []
+content_hash = "832c53b5164ae39bf7c0329e263f2fb55a00141f21774a90084e695e4954f73f"
+risk_acknowledged = false
+
+[skill.current]
+sha = "516c105a9d8260c80a9d1fd8cb4004fe22a74225"
+installed_at = "2026-07-31T06:17:43.287379Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/adversarial-reviews"
+repo_alias = "4290899e4697f267"
+source_path = "rules/adversarial-reviews.md"
+history = []
+content_hash = "85cf17902b6d323f69208d06a4a0a9d370db4412d5e603f98092c92b9da2f16a"
+risk_acknowledged = false
+
+[rule.current]
+sha = "801250ade7cf35f7d39764e3d4528ada7f6db6db"
+installed_at = "2026-07-31T06:17:54.333236Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/plain-language"
+repo_alias = "4290899e4697f267"
+source_path = "rules/plain-language.md"
+history = []
+content_hash = "7eccb47c6a89272aa81fd9e1ddca795144f2ab396020a163bc864f939d20e541"
+risk_acknowledged = false
+
+[rule.current]
+sha = "d0f02626629875a5dd57ddbc611ba129cdb4092b"
+installed_at = "2026-07-31T06:17:56.592792Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/pre-existing-issues"
+repo_alias = "4290899e4697f267"
+source_path = "rules/pre-existing-issues.md"
+history = []
+content_hash = "dcc55c18052e0fa373567766756108db80508e86d97c2599ef36d44f646fa846"
+risk_acknowledged = false
+
+[rule.current]
+sha = "1d92f60fed5599f0f04bbcfe72733b0aa60be7c8"
+installed_at = "2026-07-31T06:17:58.468200Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/prek-code-quality"
+repo_alias = "4290899e4697f267"
+source_path = "rules/prek-code-quality.md"
+history = []
+content_hash = "2ee0e6b84e8fddea78b3bb96ba46f322229e5f2ffe35ca3f15cb2a81e954e83b"
+risk_acknowledged = false
+
+[rule.current]
+sha = "7e0ee1b4260c1bbe9b4c917ccc6a6aa5e169609c"
+installed_at = "2026-07-31T06:18:04.059922Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/python-docstrings"
+repo_alias = "4290899e4697f267"
+source_path = "rules/python-docstrings.md"
+history = []
+content_hash = "6a785e29638026fbd8fe745555e831d33fa733170e508c4a6c1b419978d4191b"
+risk_acknowledged = false
+
+[rule.current]
+sha = "8d619fc26fbdc64773a398798dd451875eec92bb"
+installed_at = "2026-07-31T06:18:08.405149Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/python-testing"
+repo_alias = "4290899e4697f267"
+source_path = "rules/python-testing.md"
+history = []
+content_hash = "3050fa75058befb0550157fda10915f7d98af3d3bcbd58dd3d277bce658e21c0"
+risk_acknowledged = false
+
+[rule.current]
+sha = "8d619fc26fbdc64773a398798dd451875eec92bb"
+installed_at = "2026-07-31T06:18:11.588203Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/python-type-hints"
+repo_alias = "4290899e4697f267"
+source_path = "rules/python-type-hints.md"
+history = []
+content_hash = "2684c38e2ab81f37ea4d2f17b7b3cff4a97c58d9d1ff25f3706e9145d683fd1e"
+risk_acknowledged = false
+
+[rule.current]
+sha = "59b33481710b92f88e5c76b8dfc9caa6f5175677"
+installed_at = "2026-07-31T06:18:13.225016Z"
+
+[[rule]]
+qualified_name = "4290899e4697f267/uv-installer"
+repo_alias = "4290899e4697f267"
+source_path = "rules/uv-installer.md"
+history = []
+content_hash = "939459455231671d1206da8875d143ff418893f51bef73e3add42668d220972c"
+risk_acknowledged = false
+
+[rule.current]
+sha = "801250ade7cf35f7d39764e3d4528ada7f6db6db"
+installed_at = "2026-07-31T06:18:14.913619Z"
+
+[[plugin]]
+qualified_name = "10ae737f6885d841/caveman"
+repo_alias = "10ae737f6885d841"
+flavor = "claude"
+source_path = ""
+target_dir = ".claude/plugins/aim-10ae737f6885d841/caveman"
+marketplace_name = "aim-10ae737f6885d841"
+history = []
+content_hash = "d69a3516a1e899e4f0379981f088a9124b3da4fcbc9b0057fd3ddc9a9a41d4bb"
+risk_acknowledged = false
+
+[plugin.current]
+tag = "v1.9.1"
+sha = "e2c09c9a7e66d6bb30cadb5f955bd8a36b0e8d9a"
+installed_at = "2026-07-31T06:18:58.188999Z"
+
+[managed_region_hashes]
+
+[repos]
+10ae737f6885d841 = "https://github.com/juliusbrussee/caveman"
+4290899e4697f267 = "https://github.com/jasperhg90/skills"

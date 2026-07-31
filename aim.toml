@@ -1,0 +1,99 @@
+manifest_version = 11
+symlinks = []
+agents = []
+mcp_servers = []
+targets = []
+
+[archetype]
+qualified_name = "default"
+risk_acknowledged = false
+
+[policy]
+
+[repos]
+10ae737f6885d841 = "https://github.com/juliusbrussee/caveman"
+4290899e4697f267 = "https://github.com/jasperhg90/skills"
+
+[[rule]]
+qualified_name = "4290899e4697f267/adversarial-reviews"
+repo_alias = "4290899e4697f267"
+source_path = "rules/adversarial-reviews.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/plain-language"
+repo_alias = "4290899e4697f267"
+source_path = "rules/plain-language.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/pre-existing-issues"
+repo_alias = "4290899e4697f267"
+source_path = "rules/pre-existing-issues.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/prek-code-quality"
+repo_alias = "4290899e4697f267"
+source_path = "rules/prek-code-quality.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/python-docstrings"
+repo_alias = "4290899e4697f267"
+source_path = "rules/python-docstrings.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/python-testing"
+repo_alias = "4290899e4697f267"
+source_path = "rules/python-testing.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/python-type-hints"
+repo_alias = "4290899e4697f267"
+source_path = "rules/python-type-hints.md"
+risk_acknowledged = false
+
+[[rule]]
+qualified_name = "4290899e4697f267/uv-installer"
+repo_alias = "4290899e4697f267"
+source_path = "rules/uv-installer.md"
+risk_acknowledged = false
+
+[[skill]]
+qualified_name = "4290899e4697f267/readme-creator"
+repo_alias = "4290899e4697f267"
+source_path = "skills/documentation/readme-creator"
+target_dir = ".claude/skills/readme-creator"
+risk_acknowledged = false
+
+[[skill]]
+qualified_name = "4290899e4697f267/release"
+repo_alias = "4290899e4697f267"
+source_path = "skills/ops/release"
+target_dir = ".claude/skills/release"
+risk_acknowledged = false
+
+[[skill]]
+qualified_name = "4290899e4697f267/terminal-gif"
+repo_alias = "4290899e4697f267"
+source_path = "skills/documentation/terminal-gif"
+target_dir = ".claude/skills/terminal-gif"
+risk_acknowledged = false
+
+[[skill]]
+qualified_name = "4290899e4697f267/generate-art"
+repo_alias = "4290899e4697f267"
+source_path = "skills/tools/generate-art"
+target_dir = ".claude/skills/generate-art"
+risk_acknowledged = false
+
+[[plugin]]
+qualified_name = "10ae737f6885d841/caveman"
+repo_alias = "10ae737f6885d841"
+flavor = "claude"
+source_path = ""
+marketplace_name = "caveman"
+risk_acknowledged = false
