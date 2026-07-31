@@ -90,6 +90,13 @@ source_path = "skills/tools/generate-art"
 target_dir = ".claude/skills/generate-art"
 risk_acknowledged = false
 
+[[skill]]
+qualified_name = "4290899e4697f267/remove-image-background"
+repo_alias = "4290899e4697f267"
+source_path = "skills/tools/remove-image-background"
+target_dir = ".claude/skills/remove-image-background"
+risk_acknowledged = false
+
 [[plugin]]
 qualified_name = "10ae737f6885d841/caveman"
 repo_alias = "10ae737f6885d841"

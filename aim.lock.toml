@@ -57,6 +57,19 @@ risk_acknowledged = false
 sha = "516c105a9d8260c80a9d1fd8cb4004fe22a74225"
 installed_at = "2026-07-31T06:17:43.287379Z"
 
+[[skill]]
+qualified_name = "4290899e4697f267/remove-image-background"
+repo_alias = "4290899e4697f267"
+source_path = "skills/tools/remove-image-background"
+target_dir = ".claude/skills/remove-image-background"
+history = []
+content_hash = "5153810b9f203e830e290f8d5dc90c66bc259e3afa2548c9e07f4e03cc9da4fb"
+risk_acknowledged = false
+
+[skill.current]
+sha = "8618a2dea8b1997e94bab553b436054ab7fec9c3"
+installed_at = "2026-07-31T07:53:41.894102Z"
+
 [[rule]]
 qualified_name = "4290899e4697f267/adversarial-reviews"
 repo_alias = "4290899e4697f267"
