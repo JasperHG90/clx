@@ -1,0 +1,17 @@
+[project]
+name = "clx"
+version = "0.1.0"
+description = "Launch Claude Code with a provider profile."
+requires-python = ">=3.11"
+dependencies = []
+
+# clx ships as a bash script, not a Python package. This file exists so the
+# test suite runs under uv/pytest in CI; nothing is built or installed.
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

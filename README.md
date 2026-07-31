@@ -1,60 +1,176 @@
-# clx
+<p align="center">
+  <img src="assets/logo.png" alt="clx logo: a terminal prompt fanning out to three provider endpoints" width="200">
+</p>
 
-Launch Claude Code against any provider (Anthropic, Bifrost, an
-Ollama-compatible gateway) by switching an `ANTHROPIC_*` profile. Your
-`~/.claude` skills, plugins, and MCP servers stay untouched.
+<h1 align="center">clx</h1>
 
-## Install
+<p align="center">
+  Launch Claude Code against any provider by switching a profile —
+  without touching your <code>~/.claude</code> setup.
+</p>
 
-    curl -fsSL https://raw.githubusercontent.com/JasperHG90/clx/main/install.sh | bash
+<p align="center">
+  <a href="https://github.com/JasperHG90/clx/actions/workflows/ci.yml"><img src="https://github.com/JasperHG90/clx/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license">
+  <img src="https://img.shields.io/badge/shell-bash-1f425f.svg" alt="Bash">
+</p>
 
-This puts `clx` in `~/.local/bin`. Add it to `PATH` if it is not there:
+<p align="center">
+  <img src="assets/demo.gif" alt="clx lists three provider profiles, then launches Claude Code on the one you pick" width="760">
+</p>
 
-    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+## Why this exists
 
-Pick the install directory with `--to`:
+Claude Code reads its provider from a handful of `ANTHROPIC_*` environment
+variables. Point it at the Anthropic API, a [Bifrost](https://github.com/maximhq/bifrost)
+gateway, or a local Ollama-compatible endpoint, and each one wants a different
+base URL, token, and model set.
 
-    curl -fsSL https://raw.githubusercontent.com/JasperHG90/clx/main/install.sh \
-      | bash -s -- --to /usr/local/bin
+Editing those vars by hand is fiddly and easy to get wrong. Worse, a stale
+`ANTHROPIC_API_KEY` left in your shell can silently send traffic straight to
+Anthropic, bypassing the gateway you meant to use.
 
-Or clone and run locally:
+`clx` keeps each provider as a named **profile** and launches Claude Code with
+exactly that profile's vars — nothing inherited, nothing leaked. Your skills,
+plugins, and MCP servers in `~/.claude` are never touched.
 
-    git clone https://github.com/JasperHG90/clx.git
-    cd clx && ./install.sh
+## Features
 
-Requires `python3` 3.11+ and the `claude` CLI.
+- **Switch providers with one word.** `clx bifrost` launches Claude Code on the
+  `bifrost` profile. No env juggling.
+- **Your `~/.claude` stays put.** Profiles only set `ANTHROPIC_*` vars; skills,
+  plugins, and MCP servers are left alone.
+- **No key leaks past the gateway.** `clx` unsets every inherited `ANTHROPIC_*`
+  var — including `ANTHROPIC_API_KEY` — before applying a profile, so a stale
+  direct-API key can't bypass your gateway.
+- **Secrets stay out of the file.** A token can be a literal or a `$VAR`
+  reference expanded from your environment at launch.
+- **Interactive or scripted.** Pick from a menu, run the create/edit wizard, or
+  name a profile directly for headless use.
+- **Forward anything to `claude`.** `clx bifrost -- -v` passes `-v` straight
+  through.
+- **Locked-down config.** The config dir is `700`, the file `600`.
 
-## Use
+## Quick start
 
-    clx                  # pick a profile, create one, or edit
-    clx bifrost          # launch with the `bifrost` profile
-    clx -n               # create a profile
-    clx -e bifrost       # edit `bifrost`, then launch
-    clx -l               # list profiles
-    clx bifrost -- -v    # forward `-v` to claude
+Install, then run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JasperHG90/clx/main/install.sh | bash
+clx
+```
+
+The first run with no config walks you through a short wizard, writes your first
+profile, and launches Claude Code on it.
+
+## Installation
+
+`clx` needs [`python3`](https://www.python.org/) 3.11+ (to read its TOML config)
+and the [`claude`](https://docs.claude.com/en/docs/claude-code) CLI.
+
+**Install script** (puts `clx` in `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JasperHG90/clx/main/install.sh | bash
+```
+
+If `~/.local/bin` is not on your `PATH`, add it:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+**Pick the install directory** with `--to`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JasperHG90/clx/main/install.sh \
+  | bash -s -- --to /usr/local/bin
+```
+
+**Or clone and install locally:**
+
+```bash
+git clone https://github.com/JasperHG90/clx.git
+cd clx && ./install.sh
+```
+
+## How to use
+
+```bash
+clx                  # pick a profile, create one, or edit
+clx bifrost          # launch with the `bifrost` profile
+clx -n               # create a profile, then launch it
+clx -e bifrost       # edit `bifrost`, then launch
+clx -l               # list profiles
+clx bifrost -- -v    # forward `-v` to claude
+```
+
+### Create a profile
+
+Run `clx -n` (or just `clx` with no profiles yet). The wizard fills in sensible
+defaults; press Enter to accept each one. It writes the profile, then launches
+Claude Code on it.
+
+<p align="center">
+  <img src="assets/wizard.gif" alt="The clx wizard prompts for a base URL, token, and model names, writes the profile, then launches Claude Code" width="760">
+</p>
+
+### Config format
 
 Profiles live in `~/.clx/config.toml`, one table per provider:
 
-    [bifrost]
-    ANTHROPIC_BASE_URL = "http://localhost:8080/anthropic"
-    ANTHROPIC_AUTH_TOKEN = "$MY_BIFROST_TOKEN"   # expanded from env at launch
-    ANTHROPIC_DEFAULT_HAIKU_MODEL = "claude-haiku-4-5"
-    ANTHROPIC_DEFAULT_SONNET_MODEL = "claude-sonnet-5"
-    ANTHROPIC_DEFAULT_OPUS_MODEL = "claude-opus-4-8"
-    ANTHROPIC_DEFAULT_FABLE_MODEL = "claude-fable-5"
+```toml
+[bifrost]
+ANTHROPIC_BASE_URL = "http://localhost:8080/anthropic"
+ANTHROPIC_AUTH_TOKEN = "$MY_BIFROST_TOKEN"   # expanded from env at launch
+ANTHROPIC_DEFAULT_HAIKU_MODEL = "claude-haiku-4-5"
+ANTHROPIC_DEFAULT_SONNET_MODEL = "claude-sonnet-5"
+ANTHROPIC_DEFAULT_OPUS_MODEL = "claude-opus-4-8"
+ANTHROPIC_DEFAULT_FABLE_MODEL = "claude-fable-5"
+```
 
-A token can be a literal or `$VAR`/`${VAR}`. The reference is expanded from your
-environment when `clx` launches; an unset reference is an error. The first run
-with no config walks you through a wizard. The config dir is `700`, the file
-`600`.
+`ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` are required; the model fields
+are optional.
 
-`clx` unsets inherited `ANTHROPIC_*` vars, including `ANTHROPIC_API_KEY`, before
-applying a profile, so a stale direct-API key cannot silently bypass your
-gateway (for example Bifrost).
+A value containing `$VAR` or `${VAR}` is expanded from your environment when
+`clx` launches. An unset reference is an error, so a missing secret fails loudly
+instead of launching against the wrong place.
+
+Override the config location with `$CLX_CONFIG_FILE` or `$CLX_DIR`.
+
+### Why the gateway can't be bypassed
+
+Every launch reads its provider from one profile, and `clx` clears the slate
+before applying it:
+
+```bash
+unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY \
+      ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL \
+      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL
+```
+
+The profile is the single source of truth for where traffic goes. Without this,
+a leftover `ANTHROPIC_API_KEY` in your shell would let Claude Code reach
+Anthropic directly and skip a gateway like Bifrost entirely.
+
+## Contributing
+
+Issues and pull requests are welcome at
+[github.com/JasperHG90/clx](https://github.com/JasperHG90/clx).
+
+Development uses [`uv`](https://github.com/astral-sh/uv) and
+[`pre-commit`](https://pre-commit.com/):
+
+```bash
+uv run pytest                # run the test suite
+pre-commit run --all-files   # shellcheck, ruff, and the rest
+```
 
 ## Uninstall
 
-    rm -f ~/.local/bin/clx && rm -rf ~/.clx
+```bash
+rm -f ~/.local/bin/clx && rm -rf ~/.clx
+```
 
 ## License
 
