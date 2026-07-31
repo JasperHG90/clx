@@ -116,10 +116,23 @@ def run_pty_prompts(args, env, steps, timeout=15):
         try:
             w, _ = os.waitpid(pid, os.WNOHANG)
             if w == pid:
+                # Child gone. Drain output still buffered in the pty (the launch
+                # banner is written just before exec and would otherwise be lost
+                # if we returned the instant the child exited).
+                while True:
+                    r, _, _ = select.select([fd], [], [], 0.1)
+                    if not r:
+                        break
+                    try:
+                        c = os.read(fd, 4096)
+                    except OSError:
+                        c = b""
+                    if not c:
+                        break
+                    buf += c
                 break
         except ChildProcessError:
             break
-    time.sleep(0.2)
     try:
         os.waitpid(pid, 0)
     except ChildProcessError:
