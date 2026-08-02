@@ -13,6 +13,7 @@ CONFIG_FILE="${CLX_CONFIG_FILE:-$CLX_DIR/config.toml}"
 PROFILE=""
 NEW=0
 EDIT=0
+DELETE=0
 LIST=0
 CLAUDE_ARGS=()
 
@@ -29,6 +30,7 @@ Options:
   -l, --list       List configured profiles and exit
   -n, --new        Run the create-profile wizard, then launch with it
   -e, --edit [P]   Edit profile P (or pick one) in the wizard, then launch
+  -d, --delete [P] Delete profile P (or pick one), after confirmation
   -h, --help       Show this help
 
 Behavior:
@@ -36,6 +38,8 @@ Behavior:
   clx bifrost       Launch with profile 'bifrost'
   clx -e bifrost    Edit profile 'bifrost' (pre-filled), then launch
   clx -e            Pick a profile to edit
+  clx -d bifrost    Delete profile 'bifrost', after confirmation
+  clx -d            Pick a profile to delete
   clx bifrost -- -v Forward '-v' to claude
   clx -- --flag     Pick a profile, forward --flag to claude
 
@@ -459,14 +463,69 @@ edit_profile() {
   echo "clx: updated profile '$name' in $CONFIG_FILE" >&2
 }
 
-# List existing profiles and read a choice; echo the chosen name. No create
-# option — used for picking a target to edit.
-pick_existing() {
-  local sel i n
-  if [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
-    echo "clx: no profiles to edit — use 'clx -n' to create one." >&2
+# Confirm, then remove a [profile] section (its header, every line in its
+# body, and one blank separator line before it, if present) from the config
+# file. Refuses on anything but an explicit y/yes so a stray Enter never
+# deletes a profile.
+delete_profile() {
+  local name="$1" confirm
+  read -r -p "Delete profile '$name'? This can't be undone. [y/N]: " confirm </dev/tty
+  confirm="$(trim "$confirm")"
+  if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+    echo "clx: cancelled — '$name' was not deleted." >&2
     return 1
   fi
+  CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" python3 <<'PY'
+import os, sys
+path = os.environ["CONFIG_FILE"]
+name = os.environ["PROFILE_NAME"]
+def header_name(line):
+    s = line.strip()
+    if "#" in s:
+        s = s[:s.index("#")].strip()  # tolerate a trailing comment on the header
+    if s.startswith("[") and s.endswith("]") and len(s) > 2:
+        key = s[1:-1].strip()
+        if len(key) >= 2 and key[0] == key[-1] and key[0] in ('"', "'"):
+            key = key[1:-1]
+        return key
+    return None
+with open(path, "r") as f:
+    lines = f.read().splitlines()
+start = None
+for i, ln in enumerate(lines):
+    if header_name(ln) == name:
+        start = i
+        break
+if start is None:
+    sys.stderr.write(f"clx: could not locate profile '{name}' in {path}\n")
+    sys.exit(3)
+end = len(lines)
+for i in range(start + 1, len(lines)):
+    if header_name(lines[i]) is not None:
+        end = i
+        break
+del_start = start
+if del_start > 0 and lines[del_start - 1].strip() == "":
+    del_start -= 1
+result = lines[:del_start] + lines[end:]
+text = ("\n".join(result) + "\n") if result else ""
+with open(path, "w") as f:
+    f.write(text)
+PY
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+  echo "clx: deleted profile '$name' from $CONFIG_FILE" >&2
+}
+
+# List existing profiles and read a choice; echo the chosen name. No create
+# option — used for picking a target to edit or delete. $1 is the verb shown
+# in the prompt and the empty-list message (defaults to "edit").
+pick_existing() {
+  local verb="${1:-edit}" sel i n cap
+  if [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
+    echo "clx: no profiles to $verb — use 'clx -n' to create one." >&2
+    return 1
+  fi
+  cap="$(tr '[:lower:]' '[:upper:]' <<<"${verb:0:1}")${verb:1}"
   while :; do
     echo "" >&2
     echo "Profiles:" >&2
@@ -475,7 +534,7 @@ pick_existing() {
       printf '  %2d) %s\n' "$i" "$n" >&2
       i=$((i+1))
     done
-    read -r -p "Edit which: " sel </dev/tty
+    read -r -p "$cap which: " sel </dev/tty
     sel="$(trim "$sel")"
     if [[ -z "$sel" ]]; then echo "  empty input" >&2; continue; fi
     if [[ "$sel" =~ ^[0-9]+$ ]]; then
@@ -492,7 +551,7 @@ pick_existing() {
 }
 
 choose_profile() {
-  local sel i n new_idx edit_idx target
+  local sel i n new_idx edit_idx delete_idx target names line
   if [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
     create_profile
     return
@@ -507,8 +566,10 @@ choose_profile() {
     done
     new_idx="$i"           # create
     edit_idx=$((i+1))      # edit
+    delete_idx=$((i+2))    # delete
     printf '  %2d) create a new profile\n' "$new_idx" >&2
     printf '  %2d) edit an existing profile\n' "$edit_idx" >&2
+    printf '  %2d) delete an existing profile\n' "$delete_idx" >&2
     read -r -p "Choose: " sel </dev/tty
     sel="$(trim "$sel")"
     if [[ -z "$sel" ]]; then echo "  empty input" >&2; continue; fi
@@ -521,9 +582,26 @@ choose_profile() {
         create_profile
         return
       elif (( sel == edit_idx )); then
-        target="$(pick_existing)" || continue
+        target="$(pick_existing edit)" || continue
         edit_profile "$target" || continue
         echo "$target"; return
+      elif (( sel == delete_idx )); then
+        target="$(pick_existing delete)" || continue
+        delete_profile "$target" || continue
+        # Refresh PROFILE_NAMES: the deleted name must not linger in the
+        # menu or in has_profile lookups for the rest of this loop.
+        names="$(profile_names)" || continue
+        PROFILE_NAMES=()
+        if [[ -n "$names" ]]; then
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && PROFILE_NAMES+=("$line")
+          done <<<"$names"
+        fi
+        if [[ ${#PROFILE_NAMES[@]} -eq 0 ]]; then
+          create_profile
+          return
+        fi
+        continue
       elif (( sel >= 1 && sel < new_idx )); then
         echo "${PROFILE_NAMES[$((sel-1))]}"
         return
@@ -546,6 +624,7 @@ while [[ $# -gt 0 ]]; do
     -l|--list)    LIST=1; shift ;;
     -n|--new)     NEW=1; shift ;;
     -e|--edit)    EDIT=1; shift ;;
+    -d|--delete)  DELETE=1; shift ;;
     --)           shift; CLAUDE_ARGS+=("$@"); break ;;
     -*)           echo "clx: unknown option: $1 (use -- to forward args to claude)" >&2; exit 1 ;;
     *)            PROFILE="$1"; shift
@@ -573,7 +652,7 @@ need claude
 # The interactive branches (edit, new, or no profile given) read from
 # /dev/tty; refuse cleanly if there is no controlling terminal. A direct
 # `clx <profile>` skips this and launches headless.
-if (( EDIT || NEW )) || [[ -z "$PROFILE" ]]; then
+if (( EDIT || NEW || DELETE )) || [[ -z "$PROFILE" ]]; then
   require_tty
 fi
 
@@ -585,9 +664,19 @@ if [[ -n "$names" ]]; then
   done <<<"$names"
 fi
 
-if [[ "$EDIT" -eq 1 ]]; then
+if [[ "$DELETE" -eq 1 ]]; then
   if [[ -z "$PROFILE" ]]; then
-    PROFILE="$(pick_existing)" || exit $?
+    PROFILE="$(pick_existing delete)" || exit $?
+  elif ! has_profile "$PROFILE"; then
+    echo "clx: profile '$PROFILE' not found." >&2
+    list_profiles >&2
+    exit 1
+  fi
+  delete_profile "$PROFILE" || exit $?
+  exit 0
+elif [[ "$EDIT" -eq 1 ]]; then
+  if [[ -z "$PROFILE" ]]; then
+    PROFILE="$(pick_existing edit)" || exit $?
   fi
   edit_profile "$PROFILE" || exit $?
 elif [[ "$NEW" -eq 1 ]]; then

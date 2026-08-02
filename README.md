@@ -101,6 +101,7 @@ clx                  # pick a profile, create one, or edit
 clx bifrost          # launch with the `bifrost` profile
 clx -n               # create a profile, then launch it
 clx -e bifrost       # edit `bifrost`, then launch
+clx -d bifrost       # delete `bifrost`, after confirmation
 clx -l               # list profiles
 clx bifrost -- -v    # forward `-v` to claude
 ```

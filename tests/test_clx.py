@@ -275,6 +275,167 @@ def test_multiline_value_no_corruption():
         shutil.rmtree(tmp)
 
 
+def test_delete_confirmed_removes_only_target():
+    """A confirmed -d removes the target section and leaves the rest intact."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        config_with_extras(cfg)
+        env = env_for(cfg, make_shim(tmp))
+        out = run_pty_prompts([CLX, "-d", "bifrost"], env, [("[y/N]", "y\n")])
+        assert "deleted profile 'bifrost'" in out, out
+        d = load(cfg)
+        assert "bifrost" not in d, d
+        assert d["anthropic"]["ANTHROPIC_AUTH_TOKEN"] == "sk-lit"
+        after = open(cfg).read()
+        assert "# top comment - keep me" in after, "top comment lost:\n" + after
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_delete_declined_keeps_profile():
+    """Anything but y/yes at the confirm prompt leaves the config untouched."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        config_with_extras(cfg)
+        before = open(cfg).read()
+        env = env_for(cfg, make_shim(tmp))
+        out = run_pty_prompts([CLX, "-d", "bifrost"], env, [("[y/N]", "\n")])
+        assert "cancelled" in out, out
+        assert open(cfg).read() == before
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_delete_last_profile_leaves_empty_file():
+    """Deleting the only profile in the file leaves it empty, not a stray blank line."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        write_config(
+            cfg,
+            '["bifrost"]\nANTHROPIC_BASE_URL = "http://x"\n'
+            'ANTHROPIC_AUTH_TOKEN = "tok"\n',
+        )
+        env = env_for(cfg, make_shim(tmp))
+        run_pty_prompts([CLX, "-d", "bifrost"], env, [("[y/N]", "y\n")])
+        assert open(cfg).read() == ""
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_delete_middle_profile_keeps_neighbors_valid():
+    """Deleting a middle profile in a 3-profile file keeps both neighbors intact and the file valid TOML."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        write_config(
+            cfg,
+            (
+                '["a"]\n'
+                'ANTHROPIC_BASE_URL = "http://a"\n'
+                'ANTHROPIC_AUTH_TOKEN = "ta"\n'
+                "\n"
+                '["b"]\n'
+                'ANTHROPIC_BASE_URL = "http://b"\n'
+                'ANTHROPIC_AUTH_TOKEN = "tb"\n'
+                "\n"
+                '["c"]\n'
+                'ANTHROPIC_BASE_URL = "http://c"\n'
+                'ANTHROPIC_AUTH_TOKEN = "tc"\n'
+            ),
+        )
+        env = env_for(cfg, make_shim(tmp))
+        run_pty_prompts([CLX, "-d", "b"], env, [("[y/N]", "y\n")])
+        d = load(cfg)
+        assert set(d) == {"a", "c"}, d
+        assert d["a"]["ANTHROPIC_AUTH_TOKEN"] == "ta"
+        assert d["c"]["ANTHROPIC_AUTH_TOKEN"] == "tc"
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_delete_last_of_several_drops_trailing_blank():
+    """Deleting the last profile of several leaves the remaining ones valid, with no trailing blank line."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        write_config(
+            cfg,
+            (
+                '["a"]\n'
+                'ANTHROPIC_BASE_URL = "http://a"\n'
+                'ANTHROPIC_AUTH_TOKEN = "ta"\n'
+                "\n"
+                '["b"]\n'
+                'ANTHROPIC_BASE_URL = "http://b"\n'
+                'ANTHROPIC_AUTH_TOKEN = "tb"\n'
+            ),
+        )
+        env = env_for(cfg, make_shim(tmp))
+        run_pty_prompts([CLX, "-d", "b"], env, [("[y/N]", "y\n")])
+        d = load(cfg)
+        assert set(d) == {"a"}, d
+        assert d["a"]["ANTHROPIC_AUTH_TOKEN"] == "ta"
+        after = open(cfg).read()
+        assert not after.endswith("\n\n"), repr(after)
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_delete_empty_config_uses_delete_verb():
+    """The empty-profile-list message says 'delete', not 'edit', when reached via -d."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")  # never created
+        env = env_for(cfg, make_shim(tmp))
+        out = run_pty([CLX, "-d"], env, [])
+        assert "no profiles to delete" in out, out
+        assert "no profiles to edit" not in out, out
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_interactive_menu_delete_option():
+    """The bare `clx` menu can delete a profile, then launch one of the survivors."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        config_with_extras(cfg)  # profiles: bifrost, anthropic (in that order)
+        env = env_for(cfg, make_shim(tmp))
+        out = run_pty_prompts(
+            [CLX],
+            env,
+            [
+                ("Choose: ", "5\n"),  # 2 profiles -> create=3, edit=4, delete=5
+                ("Delete which: ", "1\n"),  # bifrost is #1
+                ("[y/N]", "y\n"),
+                ("1) anthropic", "1\n"),  # refreshed menu: only anthropic left
+            ],
+        )
+        assert "SHIM" in out, f"expected the shimmed claude to launch:\n{out}"
+        d = load(cfg)
+        assert set(d) == {"anthropic"}, d
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_delete_unknown_profile_errors():
+    """-d on a name that doesn't exist fails without touching the file."""
+    tmp = tempfile.mkdtemp()
+    try:
+        cfg = os.path.join(tmp, "config.toml")
+        config_with_extras(cfg)
+        before = open(cfg).read()
+        env = env_for(cfg, make_shim(tmp))
+        out = run_pty([CLX, "-d", "nope"], env, [])
+        assert "not found" in out, out
+        assert open(cfg).read() == before
+    finally:
+        shutil.rmtree(tmp)
+
+
 def test_create_then_launch():
     """`clx -n` creates a profile and launches it without a name corruption.
 
@@ -318,6 +479,14 @@ def main():
         test_edit_noop_preserves_everything,
         test_edit_change_preserves_rest,
         test_multiline_value_no_corruption,
+        test_delete_confirmed_removes_only_target,
+        test_delete_declined_keeps_profile,
+        test_delete_last_profile_leaves_empty_file,
+        test_delete_middle_profile_keeps_neighbors_valid,
+        test_delete_last_of_several_drops_trailing_blank,
+        test_delete_empty_config_uses_delete_verb,
+        test_interactive_menu_delete_option,
+        test_delete_unknown_profile_errors,
         test_create_then_launch,
     ]
     for t in tests:
