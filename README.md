@@ -43,8 +43,9 @@ plugins, and MCP servers in `~/.claude` are never touched.
 - **No key leaks past the gateway.** `clx` unsets every inherited `ANTHROPIC_*`
   var — including `ANTHROPIC_API_KEY` — before applying a profile, so a stale
   direct-API key can't bypass your gateway.
-- **Secrets stay out of the file.** A token can be a literal or a `$VAR`
-  reference expanded from your environment at launch.
+- **Secrets stay out of the file.** A token can be a literal, a `$VAR`
+  reference expanded from your environment at launch, or a command that
+  prints a fresh token whenever the old one expires.
 - **Interactive or scripted.** Pick from a menu, run the create/edit wizard, or
   name a profile directly for headless use.
 - **Forward anything to `claude`.** `clx bifrost -- -v` passes `-v` straight
@@ -130,14 +131,37 @@ ANTHROPIC_DEFAULT_OPUS_MODEL = "claude-opus-4-8"
 ANTHROPIC_DEFAULT_FABLE_MODEL = "claude-fable-5"
 ```
 
-`ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` are required; the model fields
-are optional.
+`ANTHROPIC_BASE_URL` is required, plus one of `ANTHROPIC_AUTH_TOKEN` or
+`apiKeyHelper` (see below). The model fields are optional.
 
 A value containing `$VAR` or `${VAR}` is expanded from your environment when
 `clx` launches. An unset reference is an error, so a missing secret fails loudly
 instead of launching against the wrong place.
 
 Override the config location with `$CLX_CONFIG_FILE` or `$CLX_DIR`.
+
+### Short-lived tokens
+
+If your gateway issues tokens that expire, give the profile a command that
+prints a fresh one instead of a fixed token:
+
+```toml
+[gateway]
+ANTHROPIC_BASE_URL = "https://gateway.example.com/anthropic"
+apiKeyHelper = "my-cli token print"
+CLAUDE_CODE_API_KEY_HELPER_TTL_MS = "3600000"   # optional: rerun every hour
+```
+
+`clx` passes the command to Claude Code as its
+[`apiKeyHelper`](https://docs.claude.com/en/docs/claude-code/settings) setting
+(with `--settings`). Claude Code runs it at start and again when the token
+expires or the gateway rejects it, so a long session keeps working. Set
+`CLAUDE_CODE_API_KEY_HELPER_TTL_MS` to rerun it on a fixed schedule too.
+
+A profile sets either `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper`, not both:
+Claude Code prefers the fixed token, so the helper would never run. `clx` does
+not expand `$VAR` inside `apiKeyHelper`; the shell that runs the command does.
+In the wizard, answer `h` at the `Auth:` prompt.
 
 ### Why the gateway can't be bypassed
 
@@ -147,7 +171,8 @@ before applying it:
 ```bash
 unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY \
       ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL \
-      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL
+      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL \
+      CLAUDE_CODE_API_KEY_HELPER_TTL_MS
 ```
 
 The profile is the single source of truth for where traffic goes. Without this,

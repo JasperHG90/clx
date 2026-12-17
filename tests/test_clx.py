@@ -12,6 +12,7 @@ Covers the edit path the adversarial review poked at:
     other fields (the NUL-delimited read_profile_raw fix)
 """
 
+import json
 import os
 import pty
 import select
@@ -20,6 +21,8 @@ import subprocess
 import tempfile
 import tomllib
 import shutil
+
+import pytest
 
 CLX = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clx.sh"))
 
@@ -201,7 +204,7 @@ def test_edit_noop_preserves_everything():
         config_with_extras(cfg)
         env = env_for(cfg, make_shim(tmp))
         env["MY_TOKEN"] = "expandedtok"  # must NOT be substituted at edit time
-        run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 6)
+        run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 7)
         after = open(cfg).read()
         assert "# top comment - keep me" in after, "top comment lost:\n" + after
         assert "# base url note" in after, "within-section comment lost:\n" + after
@@ -224,9 +227,11 @@ def test_edit_change_preserves_rest():
         cfg = os.path.join(tmp, "config.toml")
         config_with_extras(cfg)
         env = env_for(cfg, make_shim(tmp))
-        # keep base, keep token, change haiku, keep sonnet/opus/fable
+        # keep base, auth mode, token; change haiku; keep sonnet/opus/fable
         run_pty(
-            [CLX, "-e", "bifrost"], env, ["\n", "\n", "NEW-HAIKU\n", "\n", "\n", "\n"]
+            [CLX, "-e", "bifrost"],
+            env,
+            ["\n", "\n", "\n", "NEW-HAIKU\n", "\n", "\n", "\n"],
         )
         after = open(cfg).read()
         assert "# top comment - keep me" in after, "top comment lost:\n" + after
@@ -262,7 +267,7 @@ def test_multiline_value_no_corruption():
             ),
         )
         env = env_for(cfg, make_shim(tmp))
-        run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 6)
+        run_pty([CLX, "-e", "bifrost"], env, ["\n"] * 7)
         d = load(cfg)
         assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "line1\nline2", (
             f"token corrupted: {d['bifrost']['ANTHROPIC_AUTH_TOKEN']!r}"
@@ -457,6 +462,7 @@ def test_create_then_launch():
             [
                 ("Profile name", "bifrost\n"),
                 ("ANTHROPIC_BASE_URL", "\n"),
+                ("Auth: ", "\n"),
                 ("ANTHROPIC_AUTH_TOKEN", "sk-test\n"),
                 ("HAIKU_MODEL", "\n"),
                 ("SONNET_MODEL", "\n"),
@@ -471,6 +477,288 @@ def test_create_then_launch():
         assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "sk-test", d["bifrost"]
     finally:
         shutil.rmtree(tmp)
+
+
+HELPER_CMD = (
+    'curl -sS -H "X-Vault-Token: $(vault-cli token)" https://vault.example/v1/x'
+    " | grep -o 'eyJ[A-Za-z0-9._-]*'"
+)
+
+
+def make_arg_shim(tmp: str) -> str:
+    """Write a fake `claude` that prints each argument and the auth env vars.
+
+    Parameters
+    ----------
+    tmp :
+        Directory to create the ``bin`` folder in.
+
+    Returns
+    -------
+    str
+        Path of the ``bin`` folder holding the shim.
+    """
+    b = os.path.join(tmp, "bin")
+    os.makedirs(b)
+    p = os.path.join(b, "claude")
+    with open(p, "w") as f:
+        f.write(
+            "#!/usr/bin/env bash\n"
+            'for a in "$@"; do printf "ARG=%s\\n" "$a"; done\n'
+            'echo "TOKEN=${ANTHROPIC_AUTH_TOKEN-<unset>}"\n'
+            'echo "TTL=${CLAUDE_CODE_API_KEY_HELPER_TTL_MS-<unset>}"\n'
+        )
+    os.chmod(p, 0o755)
+    return b
+
+
+def helper_config(cfg: str, ttl: str | None = "3600000") -> None:
+    """Write a config whose ``gw`` profile authenticates with ``apiKeyHelper``.
+
+    Parameters
+    ----------
+    cfg :
+        Path of the config file to write.
+    ttl :
+        Value for ``CLAUDE_CODE_API_KEY_HELPER_TTL_MS``, or ``None`` to omit it.
+    """
+    esc = HELPER_CMD.replace("\\", "\\\\").replace('"', '\\"')
+    text = (
+        '["gw"]\n'
+        'ANTHROPIC_BASE_URL = "https://gw.example/anthropic"\n'
+        f'apiKeyHelper = "{esc}"\n'
+        'ANTHROPIC_DEFAULT_HAIKU_MODEL = "small"\n'
+    )
+    if ttl is not None:
+        text += f'CLAUDE_CODE_API_KEY_HELPER_TTL_MS = "{ttl}"\n'
+    write_config(cfg, text)
+
+
+def test_helper_profile_passes_settings_to_claude(tmp_path: os.PathLike) -> None:
+    """A helper profile launches claude with --settings and no fixed token."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    helper_config(cfg)
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    env["ANTHROPIC_AUTH_TOKEN"] = "stale-inherited-token"
+    r = subprocess.run(
+        [CLX, "gw", "--", "-p", "hi"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 0, r.stderr
+    args = [ln[4:] for ln in r.stdout.splitlines() if ln.startswith("ARG=")]
+    assert args[0] == "--settings", args
+    assert json.loads(args[1]) == {"apiKeyHelper": HELPER_CMD}
+    assert args[2:] == ["-p", "hi"], args
+    assert "TOKEN=<unset>" in r.stdout, r.stdout
+    assert "TTL=3600000" in r.stdout, r.stdout
+    assert "auth=apiKeyHelper" in r.stderr, r.stderr
+
+
+def test_token_profile_passes_no_settings(tmp_path: os.PathLike) -> None:
+    """A fixed-token profile adds no --settings and clears an inherited TTL."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg, '["a"]\nANTHROPIC_BASE_URL = "http://x"\nANTHROPIC_AUTH_TOKEN = "tok"\n'
+    )
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    env["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] = "5"
+    r = subprocess.run(
+        [CLX, "a"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "ARG=" not in r.stdout, r.stdout
+    assert "TOKEN=tok" in r.stdout and "TTL=<unset>" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            'ANTHROPIC_AUTH_TOKEN = "tok"\napiKeyHelper = "echo t"\n',
+            "sets both ANTHROPIC_AUTH_TOKEN and apiKeyHelper",
+        ),
+        ("", "needs ANTHROPIC_AUTH_TOKEN or apiKeyHelper"),
+        (
+            'ANTHROPIC_AUTH_TOKEN = "tok"\nCLAUDE_CODE_API_KEY_HELPER_TTL_MS = "10"\n',
+            "CLAUDE_CODE_API_KEY_HELPER_TTL_MS without apiKeyHelper",
+        ),
+        (
+            'apiKeyHelper = "echo t"\nCLAUDE_CODE_API_KEY_HELPER_TTL_MS = "soon"\n',
+            "must be a positive whole number",
+        ),
+        (
+            'apiKeyHelper = "echo t"\nCLAUDE_CODE_API_KEY_HELPER_TTL_MS = "\u00b2"\n',
+            "must be a positive whole number",
+        ),
+    ],
+)
+def test_bad_auth_config_refused(
+    tmp_path: os.PathLike, body: str, message: str
+) -> None:
+    """Launch refuses a profile whose auth fields conflict or are invalid."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(cfg, '["a"]\nANTHROPIC_BASE_URL = "http://x"\n' + body)
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    r = subprocess.run(
+        [CLX, "a"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode != 0
+    assert message in r.stderr, r.stderr
+    assert "ARG=" not in r.stdout and "TOKEN=" not in r.stdout, r.stdout
+
+
+def test_create_helper_profile(tmp_path: os.PathLike) -> None:
+    """The wizard writes a helper profile with no token, then launches it."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    env["CLX_DIR"] = str(tmp_path)
+    out = run_pty_prompts(
+        [CLX, "-n"],
+        env,
+        [
+            ("Profile name", "gw\n"),
+            ("ANTHROPIC_BASE_URL", "https://gw.example\n"),
+            ("Auth: ", "h\n"),
+            ("apiKeyHelper", HELPER_CMD + "\n"),
+            ("TTL_MS", "60000\n"),
+            ("HAIKU_MODEL", "\n"),
+            ("SONNET_MODEL", "\n"),
+            ("OPUS_MODEL", "\n"),
+            ("FABLE_MODEL", "\n"),
+        ],
+    )
+    assert "ARG=--settings" in out, out
+    d = load(cfg)["gw"]
+    assert d["apiKeyHelper"] == HELPER_CMD, d
+    assert d["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] == "60000", d
+    assert "ANTHROPIC_AUTH_TOKEN" not in d, d
+
+
+def test_edit_switches_token_to_helper(tmp_path: os.PathLike) -> None:
+    """Editing a token profile into a helper profile drops the old token."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    config_with_extras(cfg)
+    env = env_for(cfg, make_shim(str(tmp_path)))
+    run_pty_prompts(
+        [CLX, "-e", "anthropic"],
+        env,
+        [
+            ("ANTHROPIC_BASE_URL", "\n"),
+            ("Auth: ", "h\n"),
+            ("apiKeyHelper", "echo tok\n"),
+            ("TTL_MS", "\n"),
+            ("HAIKU_MODEL", "\n"),
+            ("SONNET_MODEL", "\n"),
+            ("OPUS_MODEL", "\n"),
+            ("FABLE_MODEL", "\n"),
+        ],
+    )
+    d = load(cfg)
+    assert d["anthropic"].get("apiKeyHelper") == "echo tok", d["anthropic"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in d["anthropic"], d["anthropic"]
+    assert d["bifrost"]["ANTHROPIC_AUTH_TOKEN"] == "$MY_TOKEN", d["bifrost"]
+
+
+def test_edit_helper_profile_keeps_defaults(tmp_path: os.PathLike) -> None:
+    """Pressing Enter through an edit keeps a helper profile unchanged."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    helper_config(cfg)
+    before = load(cfg)
+    env = env_for(cfg, make_shim(str(tmp_path)))
+    run_pty_prompts(
+        [CLX, "-e", "gw"],
+        env,
+        [
+            ("ANTHROPIC_BASE_URL", "\n"),
+            ("Auth: (t) fixed token, (h) helper command that prints a token [h]", "\n"),
+            ("apiKeyHelper", "\n"),
+            ("TTL_MS", "\n"),
+            ("HAIKU_MODEL", "\n"),
+            ("SONNET_MODEL", "\n"),
+            ("OPUS_MODEL", "\n"),
+            ("FABLE_MODEL", "\n"),
+        ],
+    )
+    assert load(cfg) == before, open(cfg).read()
+
+
+def test_blank_fields_not_exported(tmp_path: os.PathLike) -> None:
+    """Blank token or TTL values are skipped rather than exported as-is."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg,
+        '["a"]\nANTHROPIC_BASE_URL = "http://x"\napiKeyHelper = "echo t"\n'
+        'ANTHROPIC_AUTH_TOKEN = ""\nCLAUDE_CODE_API_KEY_HELPER_TTL_MS = "  "\n',
+    )
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    r = subprocess.run(
+        [CLX, "a"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "TOKEN=<unset>" in r.stdout and "TTL=<unset>" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("flag", [["--settings", "my.json"], ["--settings=my.json"]])
+def test_helper_refuses_forwarded_settings(
+    tmp_path: os.PathLike, flag: list[str]
+) -> None:
+    """A forwarded --settings is refused because it would drop the helper."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    helper_config(cfg)
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    r = subprocess.run(
+        [CLX, "gw", "--", *flag],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 2, r.stderr
+    assert "uses apiKeyHelper" in r.stderr, r.stderr
+    assert "ARG=" not in r.stdout, r.stdout
+
+
+def test_edit_keeps_var_ttl(tmp_path: os.PathLike) -> None:
+    """Pressing Enter at the TTL prompt keeps a $VAR reference."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    helper_config(cfg, ttl="$MY_TTL")
+    env = env_for(cfg, make_shim(str(tmp_path)))
+    out = run_pty_prompts(
+        [CLX, "-e", "gw"],
+        env,
+        [
+            ("ANTHROPIC_BASE_URL", "\n"),
+            ("Auth: ", "\n"),
+            ("apiKeyHelper", "\n"),
+            ("TTL_MS", "\n"),
+            ("HAIKU_MODEL", "\n"),
+            ("SONNET_MODEL", "\n"),
+            ("OPUS_MODEL", "\n"),
+            ("FABLE_MODEL", "\n"),
+        ],
+    )
+    assert "use a positive whole number" not in out, out
+    assert load(cfg)["gw"]["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] == "$MY_TTL"
 
 
 def main():

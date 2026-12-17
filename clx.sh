@@ -55,8 +55,22 @@ Format: TOML, one [profile] table per provider. Keys map 1:1 to env vars:
   ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"
 
 A value containing \$VAR or \${VAR} is expanded from your environment at
-launch; an unresolved reference is an error. ANTHROPIC_BASE_URL and
-ANTHROPIC_AUTH_TOKEN are required; the model fields are optional.
+launch; an unresolved reference is an error. ANTHROPIC_BASE_URL is
+required; the model fields are optional.
+
+Auth takes one of two forms. ANTHROPIC_AUTH_TOKEN is a fixed token.
+apiKeyHelper is a shell command that prints a token; Claude Code runs it
+at start and again when the token expires or is rejected, so short-lived
+tokens refresh on their own:
+
+  [gateway]
+  ANTHROPIC_BASE_URL = "https://gateway.example.com/anthropic"
+  apiKeyHelper = "my-cli token print"
+  CLAUDE_CODE_API_KEY_HELPER_TTL_MS = "3600000"   # optional: rerun every hour
+
+Set one of ANTHROPIC_AUTH_TOKEN or apiKeyHelper, not both. clx passes
+apiKeyHelper to claude with --settings and does not expand \$VAR in it:
+the shell that runs the command does.
 EOF
 }
 
@@ -154,6 +168,8 @@ except ModuleNotFoundError:
     sys.exit(1)
 path = os.environ["CONFIG_FILE"]
 name = os.environ["PROFILE_NAME"]
+import json
+# Fields exported as env vars, in output order.
 KNOWN = (
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
@@ -161,7 +177,11 @@ KNOWN = (
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
 )
+# Claude Code settings key, passed with --settings rather than as an env var.
+HELPER = "apiKeyHelper"
+ALLOWED = KNOWN + (HELPER,)
 if not os.path.isfile(path):
     sys.stderr.write(f"clx: config file not found: {path}\n")
     sys.exit(1)
@@ -180,14 +200,26 @@ if not isinstance(sec, dict):
     sys.stderr.write(f"clx: profile '{name}' is not a table\n")
     sys.exit(2)
 for k in sec:
-    if k not in KNOWN:
+    if k not in ALLOWED:
         sys.stderr.write(f"clx: profile '{name}' has unknown field '{k}'\n")
-        sys.stderr.write(f"      allowed: {', '.join(KNOWN)}\n")
+        sys.stderr.write(f"      allowed: {', '.join(ALLOWED)}\n")
         sys.exit(2)
-for req in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
-    if req not in sec or not str(sec[req]).strip():
-        sys.stderr.write(f"clx: profile '{name}' is missing required field '{req}'\n")
-        sys.exit(2)
+def present(k):
+    return k in sec and str(sec[k]).strip() != ""
+if not present("ANTHROPIC_BASE_URL"):
+    sys.stderr.write(f"clx: profile '{name}' is missing required field 'ANTHROPIC_BASE_URL'\n")
+    sys.exit(2)
+has_token, has_helper = present("ANTHROPIC_AUTH_TOKEN"), present(HELPER)
+if has_token and has_helper:
+    # Claude Code prefers ANTHROPIC_AUTH_TOKEN, so the helper would never run.
+    sys.stderr.write(f"clx: profile '{name}' sets both ANTHROPIC_AUTH_TOKEN and {HELPER}; keep one\n")
+    sys.exit(2)
+if not has_token and not has_helper:
+    sys.stderr.write(f"clx: profile '{name}' needs ANTHROPIC_AUTH_TOKEN or {HELPER}\n")
+    sys.exit(2)
+if present("CLAUDE_CODE_API_KEY_HELPER_TTL_MS") and not has_helper:
+    sys.stderr.write(f"clx: profile '{name}' sets CLAUDE_CODE_API_KEY_HELPER_TTL_MS without {HELPER}\n")
+    sys.exit(2)
 def expand(val, key):
     def repl(m):
         var = m.group(1) or m.group(2)
@@ -198,21 +230,32 @@ def expand(val, key):
     return re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)', repl, val)
 out = []
 for k in KNOWN:
-    if k in sec:
-        ev = expand(str(sec[k]), k)
+    if present(k):
+        ev = expand(str(sec[k]), k).strip() if k == "CLAUDE_CODE_API_KEY_HELPER_TTL_MS" else expand(str(sec[k]), k)
         esc = ev.replace("'", "'\\''")
         out.append(f"export {k}='{esc}'")
+if present("CLAUDE_CODE_API_KEY_HELPER_TTL_MS"):
+    ttl = expand(str(sec["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"]), "CLAUDE_CODE_API_KEY_HELPER_TTL_MS")
+    if not re.fullmatch(r"[1-9][0-9]*", ttl.strip()):
+        sys.stderr.write(f"clx: profile '{name}' field 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS' must be a positive whole number of milliseconds\n")
+        sys.exit(2)
+if has_helper:
+    # Not expanded: the shell that runs the command resolves its own $VARs.
+    settings = json.dumps({HELPER: str(sec[HELPER])})
+    esc = settings.replace("'", "'\\''")
+    out.append(f"CLX_SETTINGS_JSON='{esc}'")
 sys.stdout.write("\n".join(out))
 PY
 }
 
 # Append a [profile] section to the config file.
 write_profile() {
-  local name="$1" base="$2" token="$3" haiku="$4" sonnet="$5" opus="$6" fable="$7"
+  local name="$1" base="$2" token="$3" haiku="$4" sonnet="$5" opus="$6" fable="$7" \
+        helper="$8" ttl="$9"
   ensure_config_dir
   CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" \
   V_BASE_URL="$base" V_AUTH_TOKEN="$token" V_HAIKU="$haiku" V_SONNET="$sonnet" \
-  V_OPUS="$opus" V_FABLE="$fable" python3 <<'PY'
+  V_OPUS="$opus" V_FABLE="$fable" V_HELPER="$helper" V_TTL="$ttl" python3 <<'PY'
 import os
 path = os.environ["CONFIG_FILE"]
 name = os.environ["PROFILE_NAME"]
@@ -229,6 +272,8 @@ fields = [
     ("ANTHROPIC_DEFAULT_SONNET_MODEL", os.environ["V_SONNET"]),
     ("ANTHROPIC_DEFAULT_OPUS_MODEL", os.environ["V_OPUS"]),
     ("ANTHROPIC_DEFAULT_FABLE_MODEL", os.environ["V_FABLE"]),
+    ("apiKeyHelper", os.environ["V_HELPER"]),
+    ("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", os.environ["V_TTL"]),
 ]
 lines = [f'["{esc(name)}"]']
 for k, v in fields:
@@ -253,21 +298,53 @@ has_profile() {
   return 1
 }
 
-# Prompt for the six profile fields, using $1..$6 as defaults (raw, may be
-# empty). Sets globals BASE TOKEN HAIKU SONNET OPUS FABLE. A non-empty token
-# default is kept on Enter and is NEVER echoed (the literal stays hidden).
+# Prompt for the profile fields, using $1..$8 as defaults (raw, may be empty):
+# base, token, haiku, sonnet, opus, fable, helper, ttl. Sets globals BASE
+# TOKEN HAIKU SONNET OPUS FABLE HELPER TTL. Auth is either a fixed token or an
+# apiKeyHelper command; the one not chosen is left empty so the writers drop
+# it. A non-empty token default is kept on Enter and is NEVER echoed.
 prompt_fields() {
   local d_base="${1:-}" d_token="${2:-}" d_haiku="${3:-}" \
-        d_sonnet="${4:-}" d_opus="${5:-}" d_fable="${6:-}"
+        d_sonnet="${4:-}" d_opus="${5:-}" d_fable="${6:-}" \
+        d_helper="${7:-}" d_ttl="${8:-}" d_mode="t" mode
   # Init the globals we set via `read`. A failed read (no tty, EOF) would
   # otherwise leave them unset and trip `set -u` on the lines below.
-  BASE="" TOKEN="" HAIKU="" SONNET="" OPUS="" FABLE=""
+  BASE="" TOKEN="" HAIKU="" SONNET="" OPUS="" FABLE="" HELPER="" TTL=""
   while :; do
     read -r -p "ANTHROPIC_BASE_URL [${d_base}]: " BASE </dev/tty
     BASE="$(trim "${BASE:-$d_base}")"
     [[ -n "$BASE" ]] && break
     echo "  base URL required" >&2
   done
+  [[ -n "$d_helper" ]] && d_mode="h"
+  while :; do
+    mode=""
+    read -r -p "Auth: (t) fixed token, (h) helper command that prints a token [${d_mode}]: " mode </dev/tty
+    mode="$(trim "${mode:-$d_mode}")"
+    case "$mode" in
+      t|T) mode="t"; break ;;
+      h|H) mode="h"; break ;;
+    esac
+    echo "  enter t or h" >&2
+  done
+  if [[ "$mode" == "h" ]]; then
+    while :; do
+      read -r -p "apiKeyHelper (shell command) [${d_helper}]: " HELPER </dev/tty
+      HELPER="$(trim "${HELPER:-$d_helper}")"
+      [[ -n "$HELPER" ]] && break
+      echo "  command required" >&2
+    done
+    while :; do
+      read -r -p "CLAUDE_CODE_API_KEY_HELPER_TTL_MS (optional) [${d_ttl}]: " TTL </dev/tty
+      TTL="$(trim "${TTL:-$d_ttl}")"
+      # Accept a $VAR reference too; load_profile checks its value at launch.
+      [[ -z "$TTL" || "$TTL" =~ ^[1-9][0-9]*$ \
+         || "$TTL" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]] && break
+      echo "  use a positive whole number of milliseconds, or \$VAR" >&2
+    done
+    prompt_models "$d_haiku" "$d_sonnet" "$d_opus" "$d_fable"
+    return
+  fi
   if [[ -n "$d_token" ]]; then
     # -s: do not echo the typed token. The kept default is never shown either.
     # echo advances the line since -s also swallows the Enter newline. It must
@@ -286,6 +363,13 @@ prompt_fields() {
       echo "  token required (use \$VAR to reference an env var)" >&2
     done
   fi
+  prompt_models "$d_haiku" "$d_sonnet" "$d_opus" "$d_fable"
+}
+
+# Prompt for the four optional model names, using $1..$4 as defaults. Sets
+# globals HAIKU SONNET OPUS FABLE.
+prompt_models() {
+  local d_haiku="$1" d_sonnet="$2" d_opus="$3" d_fable="$4"
   read -r -p "ANTHROPIC_DEFAULT_HAIKU_MODEL  [${d_haiku}]: " HAIKU </dev/tty
   HAIKU="$(trim "${HAIKU:-$d_haiku}")"
   read -r -p "ANTHROPIC_DEFAULT_SONNET_MODEL [${d_sonnet}]: " SONNET </dev/tty
@@ -318,14 +402,17 @@ create_profile() {
     break
   done
   prompt_fields "https://api.anthropic.com" "" \
-                "claude-haiku-4-5" "claude-sonnet-5" "claude-opus-4-8" "claude-fable-5"
-  write_profile "$name" "$BASE" "$TOKEN" "$HAIKU" "$SONNET" "$OPUS" "$FABLE"
+                "claude-haiku-4-5" "claude-sonnet-5" "claude-opus-4-8" "claude-fable-5" \
+                "" ""
+  write_profile "$name" "$BASE" "$TOKEN" "$HAIKU" "$SONNET" "$OPUS" "$FABLE" \
+                "$HELPER" "$TTL"
   echo "clx: wrote profile '$name' to $CONFIG_FILE" >&2
   echo "$name"
 }
 
-# Emit the six raw (unexpanded) field values for a profile, NUL-delimited in
-# fixed order: base, token, haiku, sonnet, opus, fable. Used to pre-fill edit.
+# Emit the raw (unexpanded) field values for a profile, NUL-delimited in
+# fixed order: base, token, haiku, sonnet, opus, fable, helper, ttl. Used to
+# pre-fill edit.
 # NUL-delimited (not newline) so a value containing a newline cannot desync
 # the reader in edit_profile; the reader uses `read -rd ''`.
 read_profile_raw() {
@@ -341,7 +428,8 @@ path = os.environ["CONFIG_FILE"]
 name = os.environ["PROFILE_NAME"]
 ORDER = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
          "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-         "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL")
+         "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+         "apiKeyHelper", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS")
 if not os.path.isfile(path):
     sys.stderr.write(f"clx: config file not found: {path}\n")
     sys.exit(1)
@@ -360,14 +448,15 @@ for k in ORDER:
 PY
 }
 
-# Surgically update one [profile] section: rewrite the six known ANTHROPIC_*
-# keys in place and leave every other line in the file (other sections,
+# Surgically update one [profile] section: rewrite the known profile keys in
+# place and leave every other line in the file (other sections,
 # comments inside or outside this section, blank lines, unknown keys) alone.
 rewrite_profile() {
-  local name="$1" base="$2" token="$3" haiku="$4" sonnet="$5" opus="$6" fable="$7"
+  local name="$1" base="$2" token="$3" haiku="$4" sonnet="$5" opus="$6" fable="$7" \
+        helper="$8" ttl="$9"
   CONFIG_FILE="$CONFIG_FILE" PROFILE_NAME="$name" \
   V_BASE_URL="$base" V_AUTH_TOKEN="$token" V_HAIKU="$haiku" V_SONNET="$sonnet" \
-  V_OPUS="$opus" V_FABLE="$fable" python3 <<'PY'
+  V_OPUS="$opus" V_FABLE="$fable" V_HELPER="$helper" V_TTL="$ttl" python3 <<'PY'
 import os, sys, re
 path = os.environ["CONFIG_FILE"]
 name = os.environ["PROFILE_NAME"]
@@ -388,6 +477,8 @@ ORDER = [
     ("ANTHROPIC_DEFAULT_SONNET_MODEL", os.environ["V_SONNET"]),
     ("ANTHROPIC_DEFAULT_OPUS_MODEL", os.environ["V_OPUS"]),
     ("ANTHROPIC_DEFAULT_FABLE_MODEL", os.environ["V_FABLE"]),
+    ("apiKeyHelper", os.environ["V_HELPER"]),
+    ("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", os.environ["V_TTL"]),
 ]
 known = dict(ORDER)
 def header_name(line):
@@ -444,7 +535,7 @@ PY
 }
 
 edit_profile() {
-  local name="$1" d_base d_token d_haiku d_sonnet d_opus d_fable
+  local name="$1" d_base d_token d_haiku d_sonnet d_opus d_fable d_helper d_ttl
   if [[ ${#PROFILE_NAMES[@]} -eq 0 ]] || ! has_profile "$name"; then
     echo "clx: profile '$name' not found." >&2
     list_profiles >&2
@@ -454,12 +545,15 @@ edit_profile() {
   # command substitution truncates at the first NUL. read -rd '' reads up to
   # each NUL, so a value containing a newline is preserved exactly.
   { IFS= read -rd '' d_base;   IFS= read -rd '' d_token;  IFS= read -rd '' d_haiku;
-    IFS= read -rd '' d_sonnet; IFS= read -rd '' d_opus;   IFS= read -rd '' d_fable; \
+    IFS= read -rd '' d_sonnet; IFS= read -rd '' d_opus;   IFS= read -rd '' d_fable;
+    IFS= read -rd '' d_helper; IFS= read -rd '' d_ttl; \
   } < <(read_profile_raw "$name")
   echo "" >&2
   echo "Edit profile '$name' (press Enter to keep current)." >&2
-  prompt_fields "$d_base" "$d_token" "$d_haiku" "$d_sonnet" "$d_opus" "$d_fable"
-  rewrite_profile "$name" "$BASE" "$TOKEN" "$HAIKU" "$SONNET" "$OPUS" "$FABLE"
+  prompt_fields "$d_base" "$d_token" "$d_haiku" "$d_sonnet" "$d_opus" "$d_fable" \
+                "$d_helper" "$d_ttl"
+  rewrite_profile "$name" "$BASE" "$TOKEN" "$HAIKU" "$SONNET" "$OPUS" "$FABLE" \
+                  "$HELPER" "$TTL"
   echo "clx: updated profile '$name' in $CONFIG_FILE" >&2
 }
 
@@ -702,11 +796,28 @@ profile_env="$(load_profile "$PROFILE")" || exit $?
 # Claude Code bypass the profile's gateway (e.g. Bifrost) and hit Anthropic.
 unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY \
       ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL \
-      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL
+      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL \
+      CLAUDE_CODE_API_KEY_HELPER_TTL_MS
+# load_profile sets CLX_SETTINGS_JSON (not exported) when the profile uses
+# apiKeyHelper. Claude Code reads the helper from settings, not from env.
+CLX_SETTINGS_JSON=""
 eval "$profile_env"
+if [[ -n "$CLX_SETTINGS_JSON" ]]; then
+  # claude keeps only one --settings, so a forwarded one would drop the helper.
+  for a in ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}; do
+    if [[ "$a" == --settings || "$a" == --settings=* ]]; then
+      echo "clx: profile '$PROFILE' uses apiKeyHelper, which clx passes with --settings;" \
+           "put the helper in your settings file instead, or drop --settings" >&2
+      exit 2
+    fi
+  done
+  CLAUDE_ARGS=(--settings "$CLX_SETTINGS_JSON" ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"})
+fi
 
 TOKEN_LOG="<unset>"
-if [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+if [[ -n "$CLX_SETTINGS_JSON" ]]; then
+  TOKEN_LOG="apiKeyHelper"
+elif [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
   if (( ${#ANTHROPIC_AUTH_TOKEN} > 8 )); then
     TOKEN_LOG="${ANTHROPIC_AUTH_TOKEN:0:4}…"
   else
