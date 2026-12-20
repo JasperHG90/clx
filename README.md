@@ -138,6 +138,14 @@ A value containing `$VAR` or `${VAR}` is expanded from your environment when
 `clx` launches. An unset reference is an error, so a missing secret fails loudly
 instead of launching against the wrong place.
 
+### Keeping `/model` out of your other sessions
+
+Claude Code saves a `/model` pick to `~/.claude/settings.json`, which every
+claude session reads. So `clx` notes the `model` value there before it starts
+claude and puts it back when claude exits. Only that key is touched. While a
+clx session runs, the file can still show its model to other terminals; to
+avoid that, set `model = "..."` in the profile instead of using `/model`.
+
 Override the config location with `$CLX_CONFIG_FILE` or `$CLX_DIR`.
 
 ### Short-lived tokens

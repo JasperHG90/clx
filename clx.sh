@@ -44,7 +44,9 @@ Behavior:
   clx -- --flag     Pick a profile, forward --flag to claude
 
 Config: $CONFIG_FILE  (override with \$CLX_CONFIG_FILE or \$CLX_DIR)
-Format: TOML, one [profile] table per provider. Keys map 1:1 to env vars:
+Format: TOML, one [profile] table per provider. Any UPPER_SNAKE key is
+exported as an env var; any other key (apiKeyHelper, model, ...) is a Claude
+Code setting, passed with --settings:
 
   [bifrost]
   ANTHROPIC_BASE_URL = "http://localhost:8080/anthropic"
@@ -53,6 +55,8 @@ Format: TOML, one [profile] table per provider. Keys map 1:1 to env vars:
   ANTHROPIC_DEFAULT_SONNET_MODEL = "sonnet"
   ANTHROPIC_DEFAULT_OPUS_MODEL = "opus"
   ANTHROPIC_DEFAULT_FABLE_MODEL = "fable"
+  CLAUDE_CODE_AUTO_MODE_MODEL = "haiku"         # any env var works
+  model = "sonnet"                              # any settings key works
 
 A value containing \$VAR or \${VAR} is expanded from your environment at
 launch; an unresolved reference is an error. ANTHROPIC_BASE_URL is
@@ -169,19 +173,14 @@ except ModuleNotFoundError:
 path = os.environ["CONFIG_FILE"]
 name = os.environ["PROFILE_NAME"]
 import json
-# Fields exported as env vars, in output order.
-KNOWN = (
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
-    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-)
 # Claude Code settings key, passed with --settings rather than as an env var.
 HELPER = "apiKeyHelper"
-ALLOWED = KNOWN + (HELPER,)
+# A key spelled like an env var (UPPER_SNAKE) is exported; any other key is a
+# Claude Code settings key and goes into the --settings JSON.
+# Env vars clx itself reads after loading, so they are exported in its shell.
+SHELL_VARS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
+def is_env(k):
+    return re.fullmatch(r"[A-Z][A-Z0-9_]*", k) is not None
 if not os.path.isfile(path):
     sys.stderr.write(f"clx: config file not found: {path}\n")
     sys.exit(1)
@@ -199,11 +198,6 @@ sec = data[name]
 if not isinstance(sec, dict):
     sys.stderr.write(f"clx: profile '{name}' is not a table\n")
     sys.exit(2)
-for k in sec:
-    if k not in ALLOWED:
-        sys.stderr.write(f"clx: profile '{name}' has unknown field '{k}'\n")
-        sys.stderr.write(f"      allowed: {', '.join(ALLOWED)}\n")
-        sys.exit(2)
 def present(k):
     return k in sec and str(sec[k]).strip() != ""
 if not present("ANTHROPIC_BASE_URL"):
@@ -229,20 +223,41 @@ def expand(val, key):
         return os.environ[var]
     return re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)', repl, val)
 out = []
-for k in KNOWN:
-    if present(k):
-        ev = expand(str(sec[k]), k).strip() if k == "CLAUDE_CODE_API_KEY_HELPER_TTL_MS" else expand(str(sec[k]), k)
-        esc = ev.replace("'", "'\\''")
+settings = {}
+for k, raw in sec.items():
+    if not is_env(k):
+        # Not expanded: the shell that runs a command resolves its own $VARs.
+        if not (isinstance(raw, str) and raw.strip() == ""):
+            settings[k] = raw
+        continue
+    if isinstance(raw, (dict, list)):
+        sys.stderr.write(f"clx: profile '{name}' field '{k}' is an env var and must be a string, number or boolean\n")
+        sys.exit(2)
+    if not present(k):
+        continue
+    sval = str(raw).lower() if isinstance(raw, bool) else str(raw)
+    ev = expand(sval, k)
+    if k == "CLAUDE_CODE_API_KEY_HELPER_TTL_MS":
+        ev = ev.strip()
+    esc = ev.replace("'", "'\\''")
+    if k in SHELL_VARS:
         out.append(f"export {k}='{esc}'")
+    else:
+        # Handed to claude with `env`, never assigned in this shell, so a key
+        # named like one of clx's own variables (PATH, UID, ...) cannot break it.
+        out.append(f"CLX_ENV+=('{k}={esc}')")
 if present("CLAUDE_CODE_API_KEY_HELPER_TTL_MS"):
     ttl = expand(str(sec["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"]), "CLAUDE_CODE_API_KEY_HELPER_TTL_MS")
     if not re.fullmatch(r"[1-9][0-9]*", ttl.strip()):
         sys.stderr.write(f"clx: profile '{name}' field 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS' must be a positive whole number of milliseconds\n")
         sys.exit(2)
-if has_helper:
-    # Not expanded: the shell that runs the command resolves its own $VARs.
-    settings = json.dumps({HELPER: str(sec[HELPER])})
-    esc = settings.replace("'", "'\\''")
+if settings:
+    try:
+        js = json.dumps(settings)
+    except TypeError as e:
+        sys.stderr.write(f"clx: profile '{name}' has a settings value that is not plain data: {e}\n")
+        sys.exit(2)
+    esc = js.replace("'", "'\\''")
     out.append(f"CLX_SETTINGS_JSON='{esc}'")
 sys.stdout.write("\n".join(out))
 PY
@@ -593,15 +608,24 @@ for i, ln in enumerate(lines):
 if start is None:
     sys.stderr.write(f"clx: could not locate profile '{name}' in {path}\n")
     sys.exit(3)
-end = len(lines)
-for i in range(start + 1, len(lines)):
-    if header_name(lines[i]) is not None:
-        end = i
-        break
-del_start = start
-if del_start > 0 and lines[del_start - 1].strip() == "":
-    del_start -= 1
-result = lines[:del_start] + lines[end:]
+def table_root(key):
+    # First segment of a (possibly quoted) dotted table key.
+    if key and key[0] in ('"', "'"):
+        end = key.find(key[0], 1)
+        return key[1:end] if end > 0 else key
+    return key.split(".", 1)[0].strip()
+# Drop the profile's own table and any nested tables ([name.sub], placed
+# anywhere in the file), each with the blank line above it.
+result = []
+dropping = False
+for ln in lines:
+    h = header_name(ln)
+    if h is not None:
+        dropping = table_root(h) == name
+        if dropping and result and result[-1].strip() == "":
+            result.pop()
+    if not dropping:
+        result.append(ln)
 text = ("\n".join(result) + "\n") if result else ""
 with open(path, "w") as f:
     f.write(text)
@@ -798,16 +822,18 @@ unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY \
       ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL \
       ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL \
       CLAUDE_CODE_API_KEY_HELPER_TTL_MS
-# load_profile sets CLX_SETTINGS_JSON (not exported) when the profile uses
-# apiKeyHelper. Claude Code reads the helper from settings, not from env.
+# load_profile sets CLX_SETTINGS_JSON (not exported) when the profile has
+# Claude Code settings keys (apiKeyHelper, model, ...). They go to claude
+# with --settings.
 CLX_SETTINGS_JSON=""
+CLX_ENV=()
 eval "$profile_env"
 if [[ -n "$CLX_SETTINGS_JSON" ]]; then
-  # claude keeps only one --settings, so a forwarded one would drop the helper.
+  # claude keeps only one --settings, so a forwarded one would drop the profile's.
   for a in ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}; do
     if [[ "$a" == --settings || "$a" == --settings=* ]]; then
-      echo "clx: profile '$PROFILE' uses apiKeyHelper, which clx passes with --settings;" \
-           "put the helper in your settings file instead, or drop --settings" >&2
+      echo "clx: profile '$PROFILE' has settings keys, which clx passes with --settings;" \
+           "put them in your settings file instead, or drop --settings" >&2
       exit 2
     fi
   done
@@ -815,19 +841,85 @@ if [[ -n "$CLX_SETTINGS_JSON" ]]; then
 fi
 
 TOKEN_LOG="<unset>"
-if [[ -n "$CLX_SETTINGS_JSON" ]]; then
-  TOKEN_LOG="apiKeyHelper"
-elif [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+if [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
   if (( ${#ANTHROPIC_AUTH_TOKEN} > 8 )); then
     TOKEN_LOG="${ANTHROPIC_AUTH_TOKEN:0:4}…"
   else
     TOKEN_LOG="<set>"
   fi
+elif [[ -n "$CLX_SETTINGS_JSON" ]]; then
+  TOKEN_LOG="apiKeyHelper"
 fi
 echo "clx: profile=$PROFILE  base=${ANTHROPIC_BASE_URL:-<unset>}  auth=$TOKEN_LOG" >&2
 
-if [[ ${#CLAUDE_ARGS[@]} -gt 0 ]]; then
-  exec claude "${CLAUDE_ARGS[@]}"
-else
-  exec claude
+# Claude Code's /model saves its pick to the shared user settings file, so a
+# model chosen in this session (say a local gateway model) would break every
+# other claude session. Snapshot the user-level `model` now and put it back
+# when claude exits. Only that one key is touched.
+CLAUDE_SETTINGS_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+
+# Print the `model` value in the user settings file as JSON, or nothing if the
+# file or the key is missing. Exit non-zero if the file is not valid JSON.
+read_user_model() {
+  SETTINGS_FILE="$CLAUDE_SETTINGS_FILE" python3 <<'PY'
+import json, os, sys
+path = os.environ["SETTINGS_FILE"]
+if not os.path.isfile(path):
+    sys.exit(0)
+try:
+    with open(path) as f:
+        data = json.load(f)
+except ValueError:
+    sys.exit(1)
+if isinstance(data, dict) and "model" in data:
+    sys.stdout.write(json.dumps(data["model"]))
+PY
+}
+
+# Set the user-level `model` back to the JSON in $1 (empty means remove it),
+# but only when it differs from now. Leaves every other key as claude wrote it.
+restore_user_model() {
+  SETTINGS_FILE="$CLAUDE_SETTINGS_FILE" WANT="$1" python3 <<'PY'
+import json, os, sys
+path = os.environ["SETTINGS_FILE"]
+want = os.environ["WANT"]
+if not os.path.isfile(path):
+    sys.exit(0)
+try:
+    with open(path) as f:
+        data = json.load(f)
+except ValueError:
+    sys.exit(0)
+if not isinstance(data, dict):
+    sys.exit(0)
+has = "model" in data
+if want == "":
+    if not has:
+        sys.exit(0)
+    del data["model"]
+else:
+    value = json.loads(want)
+    if has and data["model"] == value:
+        sys.exit(0)
+    data["model"] = value
+tmp = path + ".clx-tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+sys.stderr.write("clx: restored the model in " + path + "\n")
+PY
+}
+
+if SAVED_MODEL="$(read_user_model)"; then
+  # claude runs as a child so this shell can restore the model after it exits.
+  # `:` handlers (not ignore) keep Ctrl-C reaching claude and still let us run
+  # the restore afterwards.
+  trap ':' INT TERM HUP
+  rc=0
+  env ${CLX_ENV[@]+"${CLX_ENV[@]}"} claude ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"} || rc=$?
+  restore_user_model "$SAVED_MODEL" || true
+  exit "$rc"
 fi
+# Settings file is unreadable JSON: do not touch it, just launch.
+exec env ${CLX_ENV[@]+"${CLX_ENV[@]}"} claude ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}

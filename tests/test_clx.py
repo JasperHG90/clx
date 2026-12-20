@@ -507,6 +507,8 @@ def make_arg_shim(tmp: str) -> str:
             'for a in "$@"; do printf "ARG=%s\\n" "$a"; done\n'
             'echo "TOKEN=${ANTHROPIC_AUTH_TOKEN-<unset>}"\n'
             'echo "TTL=${CLAUDE_CODE_API_KEY_HELPER_TTL_MS-<unset>}"\n'
+            'echo "AUTO=${CLAUDE_CODE_AUTO_MODE_MODEL-<unset>}"\n'
+            'echo "HINT=${CLAUDE_CODE_GATEWAY_HINT_HEADERS-<unset>}"\n'
         )
     os.chmod(p, 0o755)
     return b
@@ -577,6 +579,149 @@ def test_token_profile_passes_no_settings(tmp_path: os.PathLike) -> None:
     assert r.returncode == 0, r.stderr
     assert "ARG=" not in r.stdout, r.stdout
     assert "TOKEN=tok" in r.stdout and "TTL=<unset>" in r.stdout, r.stdout
+
+
+def test_any_env_var_and_settings_key_pass_through(tmp_path: os.PathLike) -> None:
+    """UPPER_SNAKE keys become env vars; other keys go into --settings."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg,
+        '["a"]\nANTHROPIC_BASE_URL = "http://x"\nANTHROPIC_AUTH_TOKEN = "tok"\n'
+        'CLAUDE_CODE_AUTO_MODE_MODEL = "haiku"\nCLAUDE_CODE_GATEWAY_HINT_HEADERS = true\n'
+        'model = "sonnet"\neffortLevel = "high"\n'
+        '[a.permissions]\nallow = ["Bash(ls:*)"]\n',
+    )
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    r = subprocess.run(
+        [CLX, "a"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 0, r.stderr
+    args = [ln[4:] for ln in r.stdout.splitlines() if ln.startswith("ARG=")]
+    assert args[0] == "--settings", args
+    assert json.loads(args[1]) == {
+        "model": "sonnet",
+        "effortLevel": "high",
+        "permissions": {"allow": ["Bash(ls:*)"]},
+    }
+    assert "AUTO=haiku" in r.stdout and "HINT=true" in r.stdout, r.stdout
+    assert "auth=<set>" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        ({"model": "sonnet", "theme": "dark"}, "sonnet"),
+        ({"theme": "dark"}, None),
+    ],
+)
+def test_clx_session_model_is_not_left_in_user_settings(
+    tmp_path: os.PathLike, before: dict[str, str], expected: str | None
+) -> None:
+    """A /model pick made inside clx is undone on exit; other changes stay."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg, '["a"]\nANTHROPIC_BASE_URL = "http://x"\nANTHROPIC_AUTH_TOKEN = "tok"\n'
+    )
+    conf = os.path.join(tmp_path, "claude-home")
+    os.makedirs(conf)
+    settings = os.path.join(conf, "settings.json")
+    with open(settings, "w") as f:
+        json.dump(before, f)
+    b = os.path.join(tmp_path, "bin")
+    os.makedirs(b)
+    shim = os.path.join(b, "claude")
+    with open(shim, "w") as f:
+        f.write(
+            "#!/usr/bin/env python3\n"
+            "import json, os\n"
+            "p = os.environ['CLAUDE_CONFIG_DIR'] + '/settings.json'\n"
+            "d = json.load(open(p))\n"
+            "d['model'] = 'local/qwen'\n"
+            "d['effortLevel'] = 'high'\n"
+            "json.dump(d, open(p, 'w'))\n"
+            "raise SystemExit(7)\n"
+        )
+    os.chmod(shim, 0o755)
+    env = env_for(cfg, b)
+    env["CLAUDE_CONFIG_DIR"] = conf
+    r = subprocess.run(
+        [CLX, "a"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 7, r.stderr
+    with open(settings) as f:
+        after = json.load(f)
+    assert after.get("model") == expected, after
+    assert after["effortLevel"] == "high", after
+    assert after["theme"] == "dark", after
+
+
+def test_env_key_named_like_script_variable_is_harmless(tmp_path: os.PathLike) -> None:
+    """Env keys such as CLAUDE_ARGS or UID reach claude without breaking clx."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg,
+        '["a"]\nANTHROPIC_BASE_URL = "http://x"\nANTHROPIC_AUTH_TOKEN = "tok"\n'
+        'CLAUDE_ARGS = "x"\nUID = "5"\n',
+    )
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    r = subprocess.run(
+        [CLX, "a", "--", "-p", "hi"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 0, r.stderr
+    args = [ln[4:] for ln in r.stdout.splitlines() if ln.startswith("ARG=")]
+    assert args == ["-p", "hi"], args
+
+
+def test_non_plain_settings_value_is_a_clean_error(tmp_path: os.PathLike) -> None:
+    """A TOML date in a settings key gives a clx error, not a traceback."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg,
+        '["a"]\nANTHROPIC_BASE_URL = "http://x"\nANTHROPIC_AUTH_TOKEN = "tok"\n'
+        "when = 1979-05-27\n",
+    )
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    r = subprocess.run(
+        [CLX, "a"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 2, r.stderr
+    assert "not plain data" in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
+def test_delete_removes_nested_tables(tmp_path: os.PathLike) -> None:
+    """Deleting a profile also removes its [name.sub] tables, wherever they sit."""
+    cfg = os.path.join(tmp_path, "config.toml")
+    write_config(
+        cfg,
+        '["a"]\nANTHROPIC_BASE_URL = "http://x"\nANTHROPIC_AUTH_TOKEN = "t"\n\n'
+        '["a".permissions]\nallow = ["Bash(ls)"]\n\n'
+        '["b"]\nANTHROPIC_BASE_URL = "http://y"\nANTHROPIC_AUTH_TOKEN = "t"\n\n'
+        "[a.extra]\nx = 1\n",
+    )
+    env = env_for(cfg, make_arg_shim(str(tmp_path)))
+    out = run_pty_prompts([CLX, "-d", "a"], env, [("[y/N]", "y\n")])
+    assert "deleted profile 'a'" in out, out
+    assert list(load(cfg)) == ["b"], load(cfg)
 
 
 @pytest.mark.parametrize(
@@ -734,7 +879,7 @@ def test_helper_refuses_forwarded_settings(
         timeout=10,
     )
     assert r.returncode == 2, r.stderr
-    assert "uses apiKeyHelper" in r.stderr, r.stderr
+    assert "has settings keys" in r.stderr, r.stderr
     assert "ARG=" not in r.stdout, r.stdout
 
 
